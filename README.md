@@ -1,9 +1,4 @@
-# EanHost Android
-
-<p align="center">
-  <img src="docs/assets/eanhost-logo.png" width="112" height="112" alt="EanHost logo">
-</p>
-
+![EanHost-Android social preview](https://repository-images.githubusercontent.com/1388281354/1485c8c6-d3aa-477a-b6ed-06e2a3171d2c)
 <p align="center">
   <strong>Give a fleet of Android tablets one reliable control plane.</strong><br>
   Provision devices, run durable jobs, manage bots, and monitor everything from a browser.
