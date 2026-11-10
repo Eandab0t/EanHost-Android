@@ -1197,6 +1197,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, status_light(serial))
         if sub == "files":
             path = safe_path(qs.get("path", [ROOT])[0])
+            if not path:
+                return self._json(400, {"error": "bad path"})
             return self._json(200, {"path": path, "entries": list_dir(serial, path)})
         if sub == "download":
             path = safe_path(qs.get("path", [None])[0] or "")
@@ -1302,7 +1304,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": "not found"})
 
     def api_global(self, u):
-        body = self.read_json() or {}
+        body = self.read_json()
+        if body is self._REJECTED:
+            return
+        body = body or {}
         action = str(body.get("action") or "").strip().lower()
         one = str(body.get("serial") or "").strip()
         if action not in ("start_all", "stop_all", "update_all",
@@ -1408,6 +1413,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_login(self):
         body = self.read_json()
+        if body is self._REJECTED:
+            return
         pw = (body or {}).get("password", "")
         if hash_pw(str(pw)) != cfg_load().get("password_hash"):
             return self._json(401, {"error": "wrong password"})
@@ -1424,7 +1431,10 @@ class Handler(BaseHTTPRequestHandler):
         if not any(s == serial for s, _ in SERIALS):
             return self._json(400, {"error": "unknown device"})
         if sub == "bot":
-            body = self.read_json() or {}
+            body = self.read_json()
+            if body is self._REJECTED:
+                return
+            body = body or {}
             name = str(body.get("name") or "").strip()
             action = str(body.get("action") or "").strip().lower()
             if not re.match(r"^[A-Za-z0-9_.-]+$", name) or \
@@ -1471,14 +1481,21 @@ class Handler(BaseHTTPRequestHandler):
                                         "runner did not confirm in 30s"})
         if sub == "cmd":
             body = self.read_json()
+            if body is self._REJECTED:
+                return
             cmd = (body or {}).get("cmd", "")
             if not cmd:
                 return self._json(400, {"error": "empty command"})
             r = adb(serial, cmd)
             return self._json(200, {"exit": ret(r), "output": out(r)[-40000:]})
         if sub == "mkdir":
-            body = self.read_json() or {}
+            body = self.read_json()
+            if body is self._REJECTED:
+                return
+            body = body or {}
             p = safe_path((body or {}).get("path", ""))
+            if not p:
+                return self._json(400, {"error": "bad path"})
             r = adb(serial, "mkdir -p " + shlex.quote(p))
             return self._json(200, {"exit": ret(r)})
         if sub == "delete":
@@ -1487,6 +1504,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = body or {}
             p = safe_path(body.get("path", ""))
+            if not p:
+                return self._json(400, {"error": "bad path"})
             r = adb(serial, "rm -rf " + shlex.quote(p), timeout=120)
             return self._json(200, {"exit": ret(r)})
         if sub == "rename":
@@ -1508,6 +1527,8 @@ class Handler(BaseHTTPRequestHandler):
             body = body or {}
             p = safe_path(body.get("path", ""))
             content = (body.get("content") or "").encode("utf-8")
+            if not p:
+                return self._json(400, {"error": "bad path"})
             ok = write_remote(serial, p, content)
             return self._json(200 if ok else 500, {"ok": ok})
         if sub == "upload":
@@ -1534,7 +1555,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"sent": path, "bytes": len(data),
                                     "results": results})
         if sub == "task":
-            body = self.read_json() or {}
+            body = self.read_json()
+            if body is self._REJECTED:
+                return
+            body = body or {}
             mode = body.get("mode", "supervisor")
             name = str(body.get("name") or "").strip() or (f"task-{int(time.time())}")
             script = body.get("script") or ""

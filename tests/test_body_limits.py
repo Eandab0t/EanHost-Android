@@ -7,6 +7,7 @@ from panel import panel
 class FakeHandler:
     _REJECTED = panel.Handler._REJECTED
     read_body = panel.Handler.read_body
+    read_json = panel.Handler.read_json
 
     def __init__(self, headers, body=b""):
         self.headers = headers
@@ -54,6 +55,11 @@ class ReadBodyTests(unittest.TestCase):
     def test_read_json_propagates_rejection(self):
         h = self.handler({"Content-Length": "-1"})
         self.assertIs(panel.Handler.read_json(h), panel.Handler._REJECTED)
+        self.assertEqual(h.sent[0], 400)
+
+    def test_login_stops_after_rejected_body(self):
+        h = self.handler({"Content-Length": "invalid"})
+        panel.Handler.api_login(h)
         self.assertEqual(h.sent[0], 400)
 
 
