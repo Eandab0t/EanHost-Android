@@ -245,6 +245,7 @@ table.ft .fn:hover{color:var(--accent)}
 table.ft .fn .ic{width:20px;text-align:center;flex-shrink:0;color:var(--dim)}
 table.ft tr.d .fn .ic{color:var(--accent)}
 table.ft .num{font-family:var(--mono);font-size:12.5px;color:var(--dim);white-space:nowrap}
+.num{font-variant-numeric:tabular-nums}
 table.ft .ac{text-align:right;white-space:nowrap;width:1%}
 .nerr{background:rgba(227,125,117,.07);border:1px solid rgba(227,125,117,.3);
   border-left:3px solid var(--red);padding:13px 15px;color:var(--red);
@@ -675,8 +676,8 @@ async function loadStatus(){
   catch(e){status=null}
   navCount();
 }
-async function loadStats(){
-  try{stats=await jget("/api/stats")}
+async function loadStats(fresh=false){
+  try{stats=await jget("/api/stats"+(fresh?"?fresh=1":""))}
   catch(e){stats=null}
 }
 async function loadConfig(){
@@ -730,7 +731,7 @@ function nodeCard(n){
           <span class="dot ${online?"ok":"bad"}"></span><span data-f="badge-t">${online?"ADB visible":"ADB offline"}</span></span>
         <span class="badge ${runner?"ok":"warn"}" data-f="runner-badge">Termux agent ${runner?"alive":(n.agent?"stale":"unknown")}</span>
         <span class="badge ${supervisor&&supervisor.alive?"ok":"dim"}" data-f="supervisor-badge">Supervisor ${supervisor?(supervisor.alive?"alive":"not responding"):"unknown"}</span>
-        <span class="batt" data-f="batt"${batt==null?' style="display:none"':""}>${chatt(chg)}${batt!=null?batt+"%":""}</span>
+        <span class="batt num" data-f="batt"${batt==null?' style="display:none"':""}>${chatt(chg)}${batt!=null?batt+"%":""}</span>
         ${latChip(n)}
       </div>
     </div>
@@ -757,7 +758,7 @@ function latChip(n){
   const ms=n.latency_ms;
   const txt=ms==null?"--":ms+" ms";
   const via=n.latency_via?" &#183; "+esc(n.latency_via):"";
-  return `<span class="${latCls(ms)}" data-f="lat" title="Heartbeat round-trip"><span>&#9679;</span><b>${txt}</b>${via}</span>`;
+  return `<span class="${latCls(ms)}" data-f="lat" title="Heartbeat round-trip"><span>&#9679;</span><b class="num">${txt}</b>${via}</span>`;
 }
 function botRow(serial,name,st){
   const cls=st==="UP"?"UP":(st==="STP"?"STP":"other");
@@ -861,8 +862,7 @@ function globalBar(){
   const acts=[
     ["start_all","Start All","btn-ok"],
     ["stop_all","Stop All","btn-dan"],
-    ["update_all","Update All Scripts",""],
-    ["clear_logs","Clear All Logs",""]
+    ["update_all","Update All Scripts",""]
   ];
   return `<div class="gbar" id="gbar">
     <span class="lbl">Fleet</span>
@@ -892,7 +892,7 @@ function renderDash(){
 async function globalAct(action,btn){
   if(globBusy.has(action))return;
   const labels={start_all:"Starting",stop_all:"Stopping",
-    update_all:"Updating",clear_logs:"Clearing"};
+    update_all:"Updating"};
   if(!confirm(`${labels[action]||action} across all online nodes?`))return;
   globBusy.add(action);
   if(btn){btn.classList.add("busy");btn.disabled=true}
@@ -1380,7 +1380,7 @@ function renderSettings(){
         <td><b>${esc(n.name)}</b></td>
         <td><code>${esc(n.serial)}</code></td>
         <td>${n.present?'<span class="badge ok">online</span>':'<span class="badge bad">offline</span>'}</td>
-        <td>${n.battery&&n.battery.level!=null?n.battery.level+"%"+(n.battery.charging?" &#9889;":""):"--"}</td>
+        <td><span class="num">${n.battery&&n.battery.level!=null?n.battery.level+"%"+(n.battery.charging?" &#9889;":""):"--"}</span></td>
         <td>${n.supervisor?"pid "+esc(n.supervisor.pid):"--"}</td>
         <td>${n.agent_alive?'<span class="badge ok">alive</span>':'<span class="badge warn">stale</span>'}</td>
         <td>${fastBtn(n.serial)}</td>
@@ -1418,7 +1418,7 @@ function renderSettings(){
       <button class="btn" id="refresh">Refresh now</button>
       <button class="btn btn-dan" id="logout2">Log out</button>
     </div>`;
-  $("#refresh").onclick=async()=>{await loadStatus();await loadStats();render();toast("Refreshed","ok")};
+  $("#refresh").onclick=async()=>{await loadStatus();await loadStats(true);render();toast("Refreshed","ok")};
   $("#logout2").onclick=()=>$("#logoutBtn").click();
 }
 
@@ -1560,9 +1560,11 @@ async function doDeploy(){
 /* ---------- boot ---------- */
 async function tick(){
   await loadStatus();
-  await loadStats();
   if(!status)return;
-  if(view==="dashboard"||view==="nodes"){if(!diffDash())render()}
+  if(view==="dashboard"||view==="nodes"){
+    await loadStats();
+    if(!diffDash())render()
+  }
   else if(view==="bots")renderBots();
   else if(view==="settings")renderSettings();
 }
