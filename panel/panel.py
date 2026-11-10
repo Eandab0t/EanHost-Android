@@ -25,6 +25,7 @@ STATIC = os.path.join(ROOT_BASE, "static", "index.html")
 
 ROOT = "/sdcard"
 TX = "/sdcard/EanHost/termux"
+FILES_ROOT = "/sdcard"
 SUPID = "/sdcard/EanHost/sup.pid"
 
 BOTS_DIR = TX + "/bots"
@@ -52,12 +53,7 @@ FAST_DEFAULTS = {
     "tcp_forward_base": 19000,  # host localhost port for node 0 (node N = base+N)
     "tcp_ports": {},            # per-serial override {serial: port}
     "tcp_hosts": {},            # per-serial override {serial: host}, default 127.0.0.1
-    "adb_timeout": 30,
-    "inotify_enabled": True,
-    "ram_base": "/data/data/com.termux/files/home/eanhost/ram",
-    "fallback_to_files": True,
     "global_actions_enabled": True,
-    "log_poll_ms": 2000,
 }
 
 
@@ -693,19 +689,22 @@ def node_stats(serial):
     return stats
 
 
-STATS_T = 10
+STATS_T = 45
 STATS_CACHE = {}
 STATS_LOCK = threading.Lock()
 STATS_SIG = None
 
 
-def stats_all():
-    """Cached per-node stats, refreshed at most every STATS_T seconds."""
+def stats_all(fresh=False):
+    """Cached per-node stats, refreshed at most every STATS_T seconds.
+
+    fresh=True bypasses the cache and forces a new sample (used by Refresh).
+    """
     global STATS_SIG
     with STATS_LOCK:
         sig = STATS_SIG
-        fresh = sig is not None and (time.time() - sig) < STATS_T
-        if fresh:
+        cache_fresh = sig is not None and (time.time() - sig) < STATS_T
+        if not fresh and cache_fresh:
             snap = dict(STATS_CACHE)
         else:
             snap = None
@@ -794,9 +793,18 @@ def list_dir(serial, path):
 
 
 def safe_path(path):
-    p = urllib.parse.unquote(path).strip()
+    """Normalize a POSIX path and keep it under FILES_ROOT.
+
+    Returns the normalized path, or None if it escapes FILES_ROOT.
+    """
+    p = urllib.parse.unquote(path or "").strip()
+    if not p:
+        p = "/"
     if not p.startswith("/"):
         p = "/" + p
+    p = posixpath.normpath(p)
+    if p != FILES_ROOT and not p.startswith(FILES_ROOT + "/"):
+        return None
     return p
 
 
@@ -857,6 +865,7 @@ def _ez_install(serial, name, data, token=None, env=None):
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
         tree, total = {}, 0
+        members = 0
         for item in zf.infolist():
             if item.is_dir():
                 continue
@@ -865,6 +874,10 @@ def _ez_install(serial, name, data, token=None, env=None):
             if not parts or any(p == ".." for p in parts):
                 zf.close()
                 raise ValueError("unsafe path in zip: " + n)
+            members += 1
+            if members > EZ_MEMBERS:
+                zf.close()
+                raise ValueError("zip has too many files")
             total += item.file_size
             if total > EZ_LIMIT:
                 zf.close()
@@ -1077,6 +1090,7 @@ def wait_bot_state(serial, name, action, before_pid, before_state,
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "EanHostPanel/1"
+    _REJECTED = object()
 
     def log_message(self, fmt, *args):
         pass
@@ -1129,7 +1143,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/stats":
             if not self._auth():
                 return self._json(401, {"error": "unauthorized"})
-            return self._json(200, stats_all())
+            fresh = urllib.parse.parse_qs(u.query).get("fresh", ["0"])[0] == "1"
+            return self._json(200, stats_all(fresh=fresh))
         if route == "/api/config":
             if not self._auth():
                 return self._json(401, {"error": "unauthorized"})
@@ -1139,7 +1154,6 @@ class Handler(BaseHTTPRequestHandler):
                 "fast_nodes": cfg.get("fast_nodes") or [],
                 "global_actions_enabled": bool(
                     cfg.get("global_actions_enabled", True)),
-                "log_poll_ms": int(cfg.get("log_poll_ms", 2000)),
                 "nodes": [
                     {"serial": s, "name": n,
                      "fast": fast_enabled(s)}
@@ -1185,7 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
             path = safe_path(qs.get("path", [ROOT])[0])
             return self._json(200, {"path": path, "entries": list_dir(serial, path)})
         if sub == "download":
-            path = qs.get("path", [None])[0]
+            path = safe_path(qs.get("path", [None])[0] or "")
             if not path:
                 return self._json(400, {"error": "no path"})
             data = read_remote(serial, path)
@@ -1339,17 +1353,43 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "update_all needs Fast Mode (TCP) enabled"}
         return {"error": "unknown action"}
 
-    def read_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 8 * 1024 * 1024:
-            return None
+    def read_body(self, cap):
+        """Read and validate the request body.
+
+        Returns the body bytes (possibly b'' for a missing/zero length), or
+        _REJECTED after sending a 400/413 response for malformed, negative,
+        or over-limit Content-Length values.
+        """
+        raw = self.headers.get("Content-Length")
+        if raw is None or raw == "":
+            return b""
         try:
-            return json.loads(self.rfile.read(n)) if n else {}
+            n = int(raw)
+        except ValueError:
+            self._json(400, {"error": "bad content length"})
+            return self._REJECTED
+        if n < 0:
+            self._json(400, {"error": "bad content length"})
+            return self._REJECTED
+        if n > cap:
+            self._json(413, {"error": "too large"})
+            return self._REJECTED
+        return self.rfile.read(n) if n else b""
+
+    def read_json(self):
+        data = self.read_body(8 * 1024 * 1024)
+        if data is self._REJECTED:
+            return self._REJECTED
+        try:
+            return json.loads(data) if data else {}
         except Exception:
             return None
 
     def api_config_post(self):
-        body = self.read_json() or {}
+        body = self.read_json()
+        if body is self._REJECTED:
+            return
+        body = body or {}
         serial = str(body.get("serial") or "").strip()
         if "fast" not in body:
             return self._json(400, {"error": "missing fast"})
@@ -1442,12 +1482,18 @@ class Handler(BaseHTTPRequestHandler):
             r = adb(serial, "mkdir -p " + shlex.quote(p))
             return self._json(200, {"exit": ret(r)})
         if sub == "delete":
-            body = self.read_json() or {}
+            body = self.read_json()
+            if body is self._REJECTED:
+                return
+            body = body or {}
             p = safe_path(body.get("path", ""))
             r = adb(serial, "rm -rf " + shlex.quote(p), timeout=120)
             return self._json(200, {"exit": ret(r)})
         if sub == "rename":
-            body = self.read_json() or {}
+            body = self.read_json()
+            if body is self._REJECTED:
+                return
+            body = body or {}
             p = safe_path(body.get("path", ""))
             newname = str(body.get("newname", "")).strip()
             if not p or not newname or "/" in newname:
@@ -1456,7 +1502,10 @@ class Handler(BaseHTTPRequestHandler):
             r = adb(serial, "mv " + shlex.quote(p) + " " + shlex.quote(dst))
             return self._json(200, {"exit": ret(r)})
         if sub == "writetext":
-            body = self.read_json() or {}
+            body = self.read_json()
+            if body is self._REJECTED:
+                return
+            body = body or {}
             p = safe_path(body.get("path", ""))
             content = (body.get("content") or "").encode("utf-8")
             ok = write_remote(serial, p, content)
@@ -1465,14 +1514,13 @@ class Handler(BaseHTTPRequestHandler):
             path = safe_path(qs.get("path", [None])[0] or "")
             if not path:
                 return self._json(400, {"error": "no destination"})
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > 256 * 1024 * 1024:
-                return self._json(413, {"error": "too large"})
-            data = self.rfile.read(n)
+            data = self.read_body(256 * 1024 * 1024)
+            if data is self._REJECTED:
+                return
             ok = write_remote(serial, path, data)
             return self._json(200 if ok else 500, {"ok": ok, "bytes": len(data)})
         if sub == "broadcast":
-            path = qs.get("path", [None])[0]
+            path = safe_path(qs.get("path", [None])[0] or "")
             if not path:
                 return self._json(400, {"error": "no path"})
             data = read_remote(serial, path)
@@ -1530,12 +1578,11 @@ class Handler(BaseHTTPRequestHandler):
                         if not EZ_ENVKEY.match(str(k)):
                             continue
                         env[str(k)] = str(v)
-                n = int(self.headers.get("Content-Length") or 0)
-                if n > EZ_LIMIT:
-                    return self._json(413, {"error": "zip too large"})
+                data = self.read_body(EZ_LIMIT)
+                if data is self._REJECTED:
+                    return
                 if not name:
                     return self._json(400, {"error": "missing bot name"})
-                data = self.rfile.read(n)
                 res = _ez_install(serial, name, data, token, env)
                 return self._json(200, res)
             except ValueError as e:
