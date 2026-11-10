@@ -30,7 +30,9 @@ while true; do
     echo "done $b $$ $(date +%s)" >> "$D/agent.log"
   done
   i=$((i + 1))
-  echo "$i $$ $(date +%s)" > "$D/agent.heart"
+  if [ $((i % 8)) -eq 0 ]; then
+    echo "$i $$ $(date +%s)" > "$D/agent.heart"
+  fi
   rp=$(cat "$D/bots/runner.pid" 2>/dev/null)
   if [ -z "$rp" ] || ! kill -0 "$rp" 2>/dev/null; then
     bash "$D/bots/start-bots.sh" >> "$D/bots/run.log" 2>&1

@@ -53,12 +53,7 @@ Merged over `FAST_DEFAULTS` in `panel.py`:
 | `tcp_forward_base` | `19000` | host port for node 0; node N = base+N |
 | `tcp_ports` | `{}` | per-serial port override `{serial: port}` |
 | `tcp_hosts` | `{}` | per-serial host override, default `127.0.0.1` |
-| `adb_timeout` | `30` | adb fallback timeout (s) |
-| `inotify_enabled` | `true` | host-side hint (watcher lives on device) |
-| `ram_base` | `/data/data/com.termux/files/home/eanhost/ram` | documented device RAM dir |
-| `fallback_to_files` | `true` | keep adb fallback enabled |
 | `global_actions_enabled` | `true` | show/hide the fleet action bar |
-| `log_poll_ms` | `2000` | UI log poll hint |
 
 `nodes` and `password_hash` are the pre-existing keys and are unchanged.
 

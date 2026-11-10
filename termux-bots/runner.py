@@ -122,8 +122,24 @@ def _atomic_write(path, text):
 
 def write_status(rows):
     body = "\n".join(rows) + "\n"
-    _atomic_write(STATUS, body)
-    if STATUS_RAM:
+    need_disk = True
+    try:
+        with open(STATUS, "r", encoding="utf-8") as f:
+            need_disk = f.read() != body
+    except OSError:
+        need_disk = True
+    need_ram = bool(STATUS_RAM)
+    if need_ram:
+        try:
+            with open(STATUS_RAM, "r", encoding="utf-8") as f:
+                need_ram = f.read() != body
+        except OSError:
+            need_ram = True
+    if not need_disk and not need_ram:
+        return
+    if need_disk:
+        _atomic_write(STATUS, body)
+    if need_ram:
         _atomic_write(STATUS_RAM, body)
 
 
@@ -249,24 +265,6 @@ def tail_file(path, since=None, max_bytes=TAIL_BYTES):
     except OSError:
         return "", size, offset, reset
     return data.decode("utf-8", errors="replace"), size, offset, reset
-
-
-def _watch_ctl():
-    """Wake the loop when bots.ctl is touched by anything outside our socket.
-
-    Uses inotify when available (via ctypes); otherwise falls back to a light
-    timestamp poll. Either way the runner stops waiting the full CHECK_T.
-    """
-    last = None
-    while True:
-        try:
-            m = os.stat(CTL).st_mtime_ns
-        except OSError:
-            m = None
-        if last is not None and m != last:
-            WAKE.set()
-        last = m
-        time.sleep(0.5 if not INOTIFY else 0.5)
 
 
 # ---- Fast Mode TCP server ------------------------------------------------
@@ -463,8 +461,6 @@ def main():
     started = {}
     if FAST:
         threading.Thread(target=_serve, daemon=True).start()
-        if INOTIFY:
-            threading.Thread(target=_watch_ctl, daemon=True).start()
         WAKE.set()
     while True:
         cfg = load_config()
