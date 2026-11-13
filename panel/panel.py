@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import socket
+import ssl
 import sys
 import subprocess
 import io
@@ -44,6 +45,18 @@ SESSIONS = {}
 LOCK = threading.Lock()
 CFG_LOCK = threading.Lock()
 
+# Failed-login throttling, per client IP. In-memory on purpose: the panel is a
+# single process, and a restart clearing the counters is acceptable.
+LOGIN_FAILS = {}
+LOGIN_LOCK = threading.Lock()
+LOGIN_MAX_FAILS = 5
+LOGIN_WINDOW = 300       # ignore failures older than this many seconds
+LOGIN_BLOCK = 300        # block this long after the last failure in a burst
+
+# Set when a trusted reverse proxy terminates TLS in front of a loopback-bound
+# panel. Never enable this on a panel reachable directly by untrusted clients.
+TRUST_PROXY_TLS = False
+
 # Fast Mode keeps opt-in so live bots on the legacy adb/file path are never
 # disturbed: with fast_mode False every helper below falls straight through to
 # the original adb implementation.
@@ -53,6 +66,7 @@ FAST_DEFAULTS = {
     "tcp_forward_base": 19000,  # host localhost port for node 0 (node N = base+N)
     "tcp_ports": {},            # per-serial override {serial: port}
     "tcp_hosts": {},            # per-serial override {serial: host}, default 127.0.0.1
+    "runner_secrets": {},       # optional {serial: secret} sent to runner.py
     "global_actions_enabled": True,
 }
 
@@ -288,6 +302,13 @@ def fast_call(serial, payload, timeout=TCP_READ_TIMEOUT):
     if not ensure_forward(serial):
         return None
     host, port = tcp_endpoint(serial)
+    # An optional per-device secret is attached to every request. Old runners
+    # ignore unknown JSON keys, so this is backward compatible; new runners
+    # reject requests that omit it once runner.json defines "secret".
+    secret = (cfg_load().get("runner_secrets") or {}).get(serial)
+    if secret:
+        payload = dict(payload)
+        payload["auth"] = str(secret)
     res, err = tcp_pool.call(host, port, payload, timeout=timeout)
     if err is not None or not isinstance(res, dict):
         # The adb forward dies with a device reconnect or adb-server restart.
@@ -300,8 +321,64 @@ def fast_call(serial, payload, timeout=TCP_READ_TIMEOUT):
     return res
 
 
+KDF_NAME = "pbkdf2_sha256"
+KDF_ITERATIONS = 200000
+
+
 def hash_pw(pw):
-    return hashlib.sha256(pw.encode("utf-8")).hexdigest()
+    """Return a salted, slow password hash (stdlib PBKDF2-HMAC-SHA256)."""
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", str(pw).encode("utf-8"),
+                             salt.encode("ascii"), KDF_ITERATIONS)
+    return "%s$%d$%s$%s" % (KDF_NAME, KDF_ITERATIONS, salt, dk.hex())
+
+
+def verify_pw(pw, stored):
+    """Check a password against a new PBKDF2 hash or a legacy SHA-256 hash."""
+    if not stored:
+        return False
+    stored = str(stored)
+    if stored.startswith(KDF_NAME + "$"):
+        try:
+            _, iters, salt, want = stored.split("$", 3)
+            dk = hashlib.pbkdf2_hmac("sha256", str(pw).encode("utf-8"),
+                                     salt.encode("ascii"), int(iters))
+            return secrets.compare_digest(dk.hex(), want)
+        except (TypeError, ValueError, UnicodeEncodeError):
+            return False
+    legacy = hashlib.sha256(str(pw).encode("utf-8")).hexdigest()
+    return secrets.compare_digest(legacy, stored)
+
+
+def pw_needs_upgrade(stored):
+    return not str(stored or "").startswith(KDF_NAME + "$")
+
+
+def login_block_remaining(ip):
+    """Seconds the IP must wait, or 0 when it may try again."""
+    now = time.monotonic()
+    with LOGIN_LOCK:
+        fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < LOGIN_WINDOW]
+        if fails:
+            LOGIN_FAILS[ip] = fails
+        else:
+            LOGIN_FAILS.pop(ip, None)
+        if len(fails) >= LOGIN_MAX_FAILS:
+            return max(1, int(LOGIN_BLOCK - (now - fails[-1])))
+    return 0
+
+
+def record_login_failure(ip):
+    now = time.monotonic()
+    with LOGIN_LOCK:
+        fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < LOGIN_WINDOW]
+        fails.append(now)
+        LOGIN_FAILS[ip] = fails
+
+
+def clear_login_failures(ip):
+    with LOGIN_LOCK:
+        LOGIN_FAILS.pop(ip, None)
 
 
 def adb(serial, cmd, timeout=90):
@@ -1111,19 +1188,35 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, body, "application/json", headers)
 
     def _request_token(self):
-        tok = None
-        q = urllib.parse.urlparse(self.path)
-        if q.query:
-            qs = urllib.parse.parse_qs(q.query)
-            tok = qs.get("t", [None])[0]
-        if not tok:
-            tok = self.headers.get("X-Token")
+        # Session tokens are accepted only in the X-Token header or the
+        # HttpOnly cookie. Query-string tokens (``?t=``) leaked through
+        # history, logs and Referer headers and were removed.
+        tok = self.headers.get("X-Token")
         if not tok:
             cookie = self.headers.get("Cookie", "")
-            m = re.search(r"ean_sess=([0-9a-f]+)", cookie)
+            m = re.search(r"(?:^|;\s*)ean_sess=([0-9a-f]+)", cookie)
             if m:
                 tok = m.group(1)
         return tok
+
+    def _is_https(self):
+        if isinstance(getattr(self, "connection", None), ssl.SSLSocket):
+            return True
+        if TRUST_PROXY_TLS:
+            proto = (self.headers.get("X-Forwarded-Proto") or "")
+            return proto.split(",")[0].strip().lower() == "https"
+        return False
+
+    def _cookie(self, tok, clear=False):
+        parts = ["ean_sess=%s" % tok, "Path=/", "HttpOnly", "SameSite=Lax"]
+        if self._is_https():
+            parts.append("Secure")
+        if clear:
+            parts += ["Max-Age=0",
+                      "Expires=Thu, 01 Jan 1970 00:00:00 GMT"]
+        else:
+            parts.append("Max-Age=604800")
+        return "; ".join(parts)
 
     def _auth(self):
         tok = self._request_token()
@@ -1292,9 +1385,7 @@ class Handler(BaseHTTPRequestHandler):
             drop_session(self._request_token())
             return self._json(
                 200, {"ok": True},
-                **{"Set-Cookie": "ean_sess=; Path=/; Max-Age=0; "
-                                  "Expires=Thu, 01 Jan 1970 00:00:00 GMT; "
-                                  "SameSite=Lax"})
+                **{"Set-Cookie": self._cookie("", clear=True)})
         if route == "/api/config":
             return self.api_config_post()
         if route == "/api/global":
@@ -1412,15 +1503,31 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def api_login(self):
+        ip = (getattr(self, "client_address", None) or ("unknown",))[0]
+        wait = login_block_remaining(ip)
+        if wait:
+            return self._json(
+                429, {"error": "too many attempts", "retry_after": wait},
+                **{"Retry-After": str(wait)})
         body = self.read_json()
         if body is self._REJECTED:
             return
-        pw = (body or {}).get("password", "")
-        if hash_pw(str(pw)) != cfg_load().get("password_hash"):
+        pw = str((body or {}).get("password", ""))
+        stored = cfg_load().get("password_hash")
+        if not verify_pw(pw, stored):
+            record_login_failure(ip)
             return self._json(401, {"error": "wrong password"})
+        clear_login_failures(ip)
+        if pw_needs_upgrade(stored):
+            # Transparent migration: the legacy unsalted sha256 hash is
+            # replaced as soon as we see the plaintext of a valid login.
+            try:
+                cfg_update(password_hash=hash_pw(pw))
+            except Exception:
+                pass
         tok = new_session()
         self._json(200, {"ok": True, "token": tok},
-                   **{"Set-Cookie": f"ean_sess={tok}; Path=/; SameSite=Lax"})
+                   **{"Set-Cookie": self._cookie(tok)})
         return
 
     def api_node_post(self, u):
@@ -1616,7 +1723,7 @@ class Handler(BaseHTTPRequestHandler):
 
 # ---- app --------------------------------------------------------------
 
-def serve(port, bind):
+def serve(port, bind, tls_cert=None, tls_key=None):
     class Server(ThreadingHTTPServer):
         daemon_threads = True
 
@@ -1628,33 +1735,51 @@ def serve(port, bind):
 
     threading.Thread(target=refresh_status_loop, daemon=True).start()
     httpd = Server((bind, port), Handler)
-    print(f"panel http on {bind}:{port}")
+    scheme = "http"
+    if tls_cert and tls_key:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        try:
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        except AttributeError:  # pragma: no cover - very old Python
+            pass
+        ctx.load_cert_chain(tls_cert, tls_key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
+    print(f"panel {scheme} on {bind}:{port}")
     httpd.serve_forever()
 
 
 def set_password(pw):
-    cfg = cfg_load()
-    cfg["password_hash"] = hash_pw(str(pw))
-    tmp = CONFIG + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f)
-    os.replace(tmp, CONFIG)
+    cfg_update(password_hash=hash_pw(str(pw)))
     print(f"password set in {CONFIG}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8443)
-    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--bind", default="127.0.0.1",
+                    help="listen address (default loopback; use a tunnel/proxy)")
+    ap.add_argument("--tls-cert", default=None,
+                    help="PEM certificate for native HTTPS")
+    ap.add_argument("--tls-key", default=None,
+                    help="PEM private key for native HTTPS")
+    ap.add_argument("--behind-tls-proxy", action="store_true",
+                    help="trust X-Forwarded-Proto from a loopback TLS proxy")
     ap.add_argument("--set-pass", default=None)
     args = ap.parse_args()
     if args.set_pass:
         set_password(args.set_pass)
         return
+    if bool(args.tls_cert) != bool(args.tls_key):
+        print("both --tls-cert and --tls-key are required for HTTPS")
+        return
+    if args.behind_tls_proxy:
+        global TRUST_PROXY_TLS
+        TRUST_PROXY_TLS = True
     if not cfg_load().get("password_hash"):
         print("no password set; run: python3 panel.py --set-pass <password>")
         return
-    serve(args.port, args.bind)
+    serve(args.port, args.bind, args.tls_cert, args.tls_key)
 
 
 if __name__ == "__main__":

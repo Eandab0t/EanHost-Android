@@ -20,6 +20,7 @@
 #     hot path stops wearing the tablet's flash.
 # Everything degrades to the original file/adb behaviour when Fast Mode is
 # off, so upgrading the runner is safe before the panel is switched over.
+import hmac
 import json
 import os
 import shlex
@@ -47,7 +48,21 @@ def load_runner_cfg():
 
 _RC = load_runner_cfg()
 FAST = bool(_RC.get("fast"))
-TCP_BIND = str(_RC.get("tcp_bind") or "127.0.0.1")
+TCP_SECRET = str(_RC.get("secret") or "")
+TCP_ALLOW_REMOTE = bool(_RC.get("allow_remote"))
+
+
+def safe_bind(bind, allow_remote):
+    """Keep the command socket on loopback unless explicitly opted out."""
+    b = str(bind or "127.0.0.1")
+    if allow_remote:
+        return b
+    if b in ("127.0.0.1", "::1", "localhost"):
+        return b
+    return "127.0.0.1"
+
+
+TCP_BIND = safe_bind(_RC.get("tcp_bind"), TCP_ALLOW_REMOTE)
 TCP_PORT = int(_RC.get("tcp_port") or 19000)
 RAM_DIR = _RC.get("ram_dir") or None
 INOTIFY = _RC.get("inotify", True)
@@ -395,6 +410,17 @@ def sync_bot(name):
     return {"ok": True, "name": name, "rev": rev, "log": log}
 
 
+def _auth_ok(req):
+    """True when this request may run. No secret configured = legacy open."""
+    if not TCP_SECRET:
+        return True
+    got = str(req.get("auth") or "")
+    try:
+        return hmac.compare_digest(got, TCP_SECRET)
+    except TypeError:
+        return False
+
+
 def _handle_conn(conn):
     try:
         conn.settimeout(30)
@@ -407,6 +433,10 @@ def _handle_conn(conn):
             if len(buf) > 1024 * 1024:
                 return
         req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8", "replace"))
+        if not _auth_ok(req):
+            conn.sendall(json.dumps({"ok": False, "error": "unauthorized"})
+                         .encode("utf-8") + b"\n")
+            return
         cmd = str(req.get("cmd") or "")
         if cmd == "ping":
             res = {"ok": True, "pong": True, "ts": int(time.time())}
@@ -447,7 +477,8 @@ def _serve():
         print("tcp bind failed %s:%s: %s" % (TCP_BIND, TCP_PORT, e))
         return
     srv.listen(16)
-    print("runner tcp on %s:%s" % (TCP_BIND, TCP_PORT))
+    print("runner tcp on %s:%s (auth %s)" %
+          (TCP_BIND, TCP_PORT, "on" if TCP_SECRET else "off"))
     while True:
         try:
             conn, _ = srv.accept()

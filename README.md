@@ -56,7 +56,9 @@ host disconnects.
 - **Host:** Linux, Python 3, Bash, and Android platform-tools (`adb`).
 - **Each tablet:** USB debugging enabled and authorized for the host. Install
   and open Termux, then install its basic tools with `pkg install python bash`.
-- Keep the host and devices on a **trusted network**; the panel uses HTTP.
+- Keep the host and devices on a **trusted network**. The panel binds loopback by
+  default; reach it through an SSH tunnel or a TLS reverse proxy (see
+  [security notes](docs/SECURITY.md)).
 
 ### Install and onboard
 
@@ -78,7 +80,14 @@ adb devices
 bash eanhost-up.sh
 ```
 
-Open `http://<host-ip>:8443` in a browser and sign in with the password you set.
+Start the panel (`bash panel/start.sh`) and forward its loopback port:
+
+```bash
+ssh -N -L 8443:127.0.0.1:8443 <user>@<host-ip>
+```
+
+Open `http://127.0.0.1:8443` in a browser and sign in with the password you set.
+For HTTPS or a direct LAN listener, see [security notes](docs/SECURITY.md).
 Provisioning is safe to repeat; it updates the node's display name and
 re-establishes its on-device services.
 
@@ -186,19 +195,27 @@ EanHost-Android/
 ## Configuration and security
 
 - Set the administrator password with
-  `python3 panel/panel.py --set-pass '<your-password>'`. The panel stores its
-  SHA-256 hash in `panel/config.json`; keep that file private and do not commit
-  real credentials or deployment-specific node data.
-- The panel listens on `0.0.0.0:8443` by default and serves **HTTP, not HTTPS**.
-  Restrict access to a trusted LAN or put it behind an appropriately secured
-  reverse proxy; do not expose it directly to the public internet.
+  `python3 panel/panel.py --set-pass '<your-password>'`. The panel stores a
+  salted PBKDF2-HMAC-SHA256 hash in `panel/config.json`; keep that file private
+  and do not commit real credentials or deployment-specific node data. Legacy
+  SHA-256 hashes still work and are upgraded on the next successful login.
+- The panel binds `127.0.0.1:8443` by default and speaks HTTP. Reach it through
+  an SSH tunnel, or enable native TLS (`--tls-cert` / `--tls-key`) or a
+  TLS-terminating proxy. See [security notes](docs/SECURITY.md). Do not expose
+  it directly to the public internet.
+- Failed logins are throttled per IP (5 in 5 minutes blocks for 5 minutes).
+  Sessions use `HttpOnly` cookies and never accept tokens in query strings.
 - Treat both task inboxes as code-execution interfaces: anyone who can write
   there can run commands with that lane's privileges. See the
   [queue contract security notes](docs/QUEUE-CONTRACT.md).
 - Panel sessions are held in memory and expire after seven days; restarting
-  the panel clears them. ADB must be available on the host.
+  the panel clears them and the throttle counters. ADB must be available on
+  the host.
 
 ## Documentation
+
+- [Security notes](docs/SECURITY.md) - panel transport, TLS, password storage,
+  login throttling, and Fast Mode authentication.
 
 - [Runbook and protocol notes](docs/NOTES.md) — device layout, CLI, reboot
   recovery, panel usage, and troubleshooting.
