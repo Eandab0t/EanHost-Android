@@ -34,7 +34,7 @@ trusted certificate, and forward to `127.0.0.1:8443`. Because the panel cannot
 see TLS itself, tell it to trust the proxy's scheme header:
 
 ```bash
-EANHOST_BEHIND_TLS_PROXY=1 bash panel/start.sh
+bash panel/start.sh --behind-tls-proxy
 ```
 
 Only enable `--behind-tls-proxy` when the proxy is on the same host or another
@@ -46,9 +46,9 @@ trusted hop. Otherwise a client can spoof `X-Forwarded-Proto` and receive a
 The panel can terminate TLS itself with a PEM certificate and key:
 
 ```bash
-EANHOST_TLS_CERT=/etc/ssl/eanhost/fullchain.pem \
-EANHOST_TLS_KEY=/etc/ssl/eanhost/privkey.pem \
-bash panel/start.sh
+bash panel/start.sh \
+  --tls-cert /etc/ssl/eanhost/fullchain.pem \
+  --tls-key /etc/ssl/eanhost/privkey.pem
 ```
 
 Or directly:
@@ -62,14 +62,8 @@ Native TLS requires TLS 1.2 or newer. Binding a non-loopback address is only
 reasonable in this mode; the panel does not enforce that, so set `--bind`
 deliberately.
 
-Environment overrides understood by `start.sh`:
-
-| Variable | Meaning |
-| --- | --- |
-| `EANHOST_BIND` | listen address (default `127.0.0.1`) |
-| `EANHOST_TLS_CERT` | certificate path; enables HTTPS with the key |
-| `EANHOST_TLS_KEY` | private key path; enables HTTPS with the cert |
-| `EANHOST_BEHIND_TLS_PROXY` | `1` to trust `X-Forwarded-Proto` |
+`start.sh` passes any extra arguments to `panel.py`; `EANHOST_BIND` overrides
+the listen address (default `127.0.0.1`).
 
 ## Sessions and cookies
 

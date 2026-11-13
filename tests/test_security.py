@@ -54,13 +54,11 @@ class PasswordHashTests(unittest.TestCase):
         self.assertNotEqual(a, b)
         self.assertTrue(panel.verify_pw("hunter2", a))
         self.assertFalse(panel.verify_pw("wrong", a))
-        self.assertFalse(panel.pw_needs_upgrade(a))
 
     def test_legacy_sha256_still_verifies_and_is_upgradeable(self):
         legacy = hashlib.sha256(b"hunter2").hexdigest()
         self.assertTrue(panel.verify_pw("hunter2", legacy))
         self.assertFalse(panel.verify_pw("nope", legacy))
-        self.assertTrue(panel.pw_needs_upgrade(legacy))
 
     def test_malformed_hashes_are_rejected(self):
         for value in ("", None, "pbkdf2_sha256$bad",

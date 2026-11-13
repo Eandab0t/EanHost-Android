@@ -194,23 +194,16 @@ EanHost-Android/
 
 ## Configuration and security
 
-- Set the administrator password with
-  `python3 panel/panel.py --set-pass '<your-password>'`. The panel stores a
-  salted PBKDF2-HMAC-SHA256 hash in `panel/config.json`; keep that file private
-  and do not commit real credentials or deployment-specific node data. Legacy
-  SHA-256 hashes still work and are upgraded on the next successful login.
-- The panel binds `127.0.0.1:8443` by default and speaks HTTP. Reach it through
-  an SSH tunnel, or enable native TLS (`--tls-cert` / `--tls-key`) or a
-  TLS-terminating proxy. See [security notes](docs/SECURITY.md). Do not expose
-  it directly to the public internet.
-- Failed logins are throttled per IP (5 in 5 minutes blocks for 5 minutes).
-  Sessions use `HttpOnly` cookies and never accept tokens in query strings.
-- Treat both task inboxes as code-execution interfaces: anyone who can write
-  there can run commands with that lane's privileges. See the
-  [queue contract security notes](docs/QUEUE-CONTRACT.md).
-- Panel sessions are held in memory and expire after seven days; restarting
-  the panel clears them and the throttle counters. ADB must be available on
-  the host.
+Set the administrator password with
+`python3 panel/panel.py --set-pass '<your-password>'`; the salted hash lives in
+the git-ignored `panel/config.json`. The panel binds loopback by default (use an
+SSH tunnel or TLS for remote access), throttles failed logins, and keeps
+sessions in memory. See [security notes](docs/SECURITY.md) for transport,
+cookies, password migration, and Fast Mode authentication.
+
+Treat both task inboxes as code-execution interfaces: anyone who can write
+there can run commands with that lane's privileges. See the
+[queue contract security notes](docs/QUEUE-CONTRACT.md).
 
 ## Documentation
 

@@ -350,10 +350,6 @@ def verify_pw(pw, stored):
     return secrets.compare_digest(legacy, stored)
 
 
-def pw_needs_upgrade(stored):
-    return not str(stored or "").startswith(KDF_NAME + "$")
-
-
 def login_block_remaining(ip):
     """Seconds the IP must wait, or 0 when it may try again."""
     now = time.monotonic()
@@ -1503,7 +1499,7 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def api_login(self):
-        ip = (getattr(self, "client_address", None) or ("unknown",))[0]
+        ip = self.client_address[0]
         wait = login_block_remaining(ip)
         if wait:
             return self._json(
@@ -1518,7 +1514,7 @@ class Handler(BaseHTTPRequestHandler):
             record_login_failure(ip)
             return self._json(401, {"error": "wrong password"})
         clear_login_failures(ip)
-        if pw_needs_upgrade(stored):
+        if not str(stored or "").startswith(KDF_NAME + "$"):
             # Transparent migration: the legacy unsalted sha256 hash is
             # replaced as soon as we see the plaintext of a valid login.
             try:
@@ -1738,10 +1734,7 @@ def serve(port, bind, tls_cert=None, tls_key=None):
     scheme = "http"
     if tls_cert and tls_key:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        try:
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        except AttributeError:  # pragma: no cover - very old Python
-            pass
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(tls_cert, tls_key)
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
         scheme = "https"

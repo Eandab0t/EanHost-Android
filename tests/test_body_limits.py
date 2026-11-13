@@ -12,6 +12,7 @@ class FakeHandler:
     def __init__(self, headers, body=b""):
         self.headers = headers
         self.rfile = io.BytesIO(body)
+        self.client_address = ("127.0.0.1", 0)
         self.sent = None
 
     def _json(self, code, payload):
