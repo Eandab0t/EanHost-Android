@@ -352,14 +352,6 @@ input[type=file]{display:none}
 #toast.er{border-left-color:var(--red)}
 #toast.ok{border-left-color:var(--green)}
 
-@media (min-width:561px) and (max-width:1100px){
-  .card,.fleet-labels{grid-template-columns:minmax(155px,.9fr) minmax(190px,1.1fr) 130px}
-  .fleet-labels span:last-child{display:none}
-  .card-h{grid-row:1/4}
-  .card>.res:nth-of-type(2),.card>.res:nth-of-type(3),.card>.res:nth-of-type(4){grid-column:2}
-  .card>.bots{grid-column:3;border-left:1px solid #30363d;padding-left:12px}
-  .card>.acts{grid-column:1/-1;grid-row:4;flex-direction:row;border-left:0;border-top:1px solid #30363d;padding-top:10px;margin-top:12px}
-}
 @media (max-width:900px){
   #sidebar{position:fixed;inset:0 auto 0 0;width:262px;margin-left:0;transform:translateX(-100%);box-shadow:var(--sh-lg)}
   #sidebar.open{transform:translateX(0)}
@@ -376,8 +368,6 @@ input[type=file]{display:none}
   .fleet-labels{display:none}
   .modal{max-height:94dvh}
   #console{width:100%}
-}
-@media (max-width:900px){
   .card{grid-template-columns:minmax(0,1fr);row-gap:12px;padding:16px 12px}
   .card-h{grid-column:1;grid-row:auto;flex-direction:column;align-items:flex-start;gap:9px}
   .card>.res:nth-of-type(2),.card>.res:nth-of-type(3),.card>.res:nth-of-type(4){grid-column:1;grid-row:auto}
@@ -559,6 +549,7 @@ const globBusy=new Set();
 const logOff={};
 const logRequest={page:0,drawer:0};
 const logPoll={page:0,drawer:0};
+let gridNodes=[];
 
 /* ---------- auth ---------- */
 async function api(path,opts={}){
@@ -793,7 +784,7 @@ function setW(card,key,cls,w,na){
 }
 function diffDash(){
   const g=$("#grid");if(!g||!status)return false;
-  const list=status.nodes||[];
+  const list=gridNodes.length?gridNodes:(status.nodes||[]);
   if(g.children.length!==list.length)return false;
   for(const n of list){
     const card=g.querySelector(`.card[data-serial="${CSS.escape(n.serial)}"]`);
@@ -843,15 +834,20 @@ function diffDash(){
   }
   const up=list.filter(n=>n.present).length;
   const sub=document.querySelector(".head .sub");
-  const want=up+" of "+list.length+" online · refreshing every "+(POLL/1000)+"s";
-  if(sub&&sub.innerHTML!==want)sub.innerHTML=want;
+  const want=view==="nodes"
+    ?(list[0]?list[0].serial:"")+" · "+(list[0]&&list[0].present?"online":"offline")+" · refreshing every "+(POLL/1000)+"s"
+    :up+" of "+list.length+" online · refreshing every "+(POLL/1000)+"s";
+  if(sub&&sub.textContent!==want)sub.textContent=want;
+  const fc=$("#fleetcount");
+  if(fc&&view==="dashboard"){const h=fleetCounts(list);if(fc.innerHTML!==h)fc.innerHTML=h}
   return true;
 }
 function render(){
   clearPoll();
   const c=$("#content");
   if(!status){c.innerHTML=`<div class="empty">    <div class="ic">&#9888;</div><div class="b">Cannot reach the panel</div><div class="h">Check the panel service and network, then wait for automatic retry.</div></div>`;return}
-  if(view==="dashboard"||view==="nodes")renderDash();
+  if(view==="dashboard")renderDash();
+  else if(view==="nodes")renderNode();
   else if(view==="bots")renderBots();
   else if(view==="files")renderFiles();
   else if(view==="console")renderConsolePage();
@@ -871,23 +867,119 @@ function globalBar(){
     <span class="note" id="gnote">applies to every online node</span>
   </div>`;
 }
+function fleetCounts(list){
+  const up=list.filter(n=>n.present).length;
+  const botTotal=list.reduce((a,n)=>a+(n.bots?Object.keys(n.bots).length:0),0);
+  const fastOn=list.filter(n=>fastState(n.serial)).length;
+  return `<span><b>${up}</b>/${list.length} online</span><span><b>${list.length-up}</b> offline</span>`+
+    `<span><b>${botTotal}</b> bots</span><span>fast <b>${fastOn}</b>/${list.length}</span>`;
+}
+function resTxt(s,key,unit){
+  const v=s&&s[key]!=null?s[key]:null,t=s&&s[key+"Total"]!=null?s[key+"Total"]:null;
+  return v==null?"--":v+" / "+(t!=null?t:"?")+" "+unit;
+}
+function nodeRow(n){
+  const s=(stats&&stats[n.serial])||null;
+  const online=!!n.present;
+  const bots=n.bots||{};
+  const names=Object.keys(bots);
+  const up=names.filter(k=>bots[k]==="UP").length;
+  return `<tr data-serial="${esc(n.serial)}">
+    <td><button type="button" class="fn" data-inspect="${esc(n.serial)}" aria-label="Inspect ${esc(n.name)}"><span class="ic" aria-hidden="true">&#9635;</span>${esc(n.name)} <span class="num">${esc(n.serial)}</span></button></td>
+    <td><span class="badge ${online?"ok":"bad"}" data-cell="status"><span class="dot ${online?"ok":"bad"}"></span>${online?"online":"offline"}</span></td>
+    <td class="num" data-cell="cpu">${s&&s.cpu!=null?s.cpu+"%":"--"}</td>
+    <td class="num" data-cell="ram">${resTxt(s,"ram","MB")}</td>
+    <td class="num" data-cell="disk">${resTxt(s,"disk","GB")}</td>
+    <td class="num" data-cell="bots">${names.length?up+" UP / "+names.length:"0"}</td>
+    <td>${fastBtn(n.serial)}</td>
+    <td class="ac"><button class="btn btn-sm btn-pri" data-inspect="${esc(n.serial)}">Inspect</button></td>
+  </tr>`;
+}
+function wireFleet(){
+  const c=$("#content");
+  c.querySelectorAll("[data-gal]").forEach(b=>b.onclick=()=>globalAct(b.dataset.gal,b));
+  c.querySelectorAll("[data-inspect]").forEach(b=>b.onclick=()=>{sel=b.dataset.inspect;go("nodes")});
+  c.querySelectorAll("tr[data-serial]").forEach(tr=>tr.onclick=e=>{
+    if(e.target.closest("button,select,input"))return;
+    sel=tr.dataset.serial;go("nodes");
+  });
+}
+function setCell(tr,key,val){
+  const td=tr.querySelector(`[data-cell="${key}"]`);
+  if(td&&td.textContent!==val)td.textContent=val;
+}
+function diffFleet(){
+  const list=status.nodes||[];
+  const fc=$("#fleetcount");
+  if(fc){const h=fleetCounts(list);if(fc.innerHTML!==h)fc.innerHTML=h}
+  for(const n of list){
+    const tr=document.querySelector(`tr[data-serial="${CSS.escape(n.serial)}"]`);
+    if(!tr)return false;
+    const s=(stats&&stats[n.serial])||null;
+    setCell(tr,"cpu",s&&s.cpu!=null?s.cpu+"%":"--");
+    setCell(tr,"ram",resTxt(s,"ram","MB"));
+    setCell(tr,"disk",resTxt(s,"disk","GB"));
+    const bots=n.bots||{};
+    const names=Object.keys(bots);
+    const up=names.filter(k=>bots[k]==="UP").length;
+    setCell(tr,"bots",names.length?up+" UP / "+names.length:"0");
+    const st=tr.querySelector('[data-cell="status"]');
+    if(st){
+      const w=n.present?"ok":"bad",txt=n.present?"online":"offline";
+      if(st.className!=="badge "+w)st.className="badge "+w;
+      if(st.textContent!==txt)st.textContent=txt;
+      const d=st.querySelector(".dot");
+      if(d&&!d.classList.contains(w))d.className="dot "+w;
+    }
+  }
+  return true;
+}
+function renderNode(){
+  const c=$("#content");
+  const list=status.nodes||[];
+  if(!sel||!list.some(n=>n.serial===sel))sel=(list[0]||{}).serial||null;
+  const n=list.find(x=>x.serial===sel);
+  if(!n){
+    gridNodes=[];
+    setTitle("Nodes");
+    c.innerHTML=`<div class="empty"><div class="ic">&#128421;</div><div class="b">No nodes configured</div><div class="h">Add nodes to config.json on the server.</div></div>`;
+    return;
+  }
+  setTitle(n.name,`<span class="num">${esc(n.serial)}</span>`);
+  c.innerHTML=`
+    <div class="head">
+      <h2>${esc(n.name)}</h2>
+      <span class="sub">${esc(n.serial)} · ${n.present?"online":"offline"} · refreshing every ${POLL/1000}s</span>
+      <span style="flex:1"></span>
+      <select id="nswitch" aria-label="Switch node" style="width:auto;min-width:150px">${nodes().map(s=>`<option value="${esc(s)}"${s===sel?" selected":""}>${esc(devName(s))}</option>`).join("")}</select>
+      <button class="btn btn-sm" id="backfleet">&larr; All nodes</button>
+    </div>
+    <div class="fleet-labels" aria-hidden="true"><span>Server / health</span><span>Resources</span><span>Processes</span><span>Actions</span></div>
+    <div class="grid" id="grid">${nodeCard(n)}</div>`;
+  gridNodes=[n];
+  $("#nswitch").onchange=e=>{sel=e.target.value;renderNode()};
+  $("#backfleet").onclick=()=>go("dashboard");
+  wireCards();
+}
 function renderDash(){
   const c=$("#content");
   const list=status.nodes||[];
   const up=list.filter(n=>n.present).length;
-  setTitle(view==="nodes"?"Nodes":"Dashboard");
+  setTitle("Dashboard");
   c.innerHTML=`
     <div class="head">
-      <h2>${view==="nodes"?"All nodes":"Server fleet"}</h2>
+      <h2>Server fleet</h2>
       <span class="sub">${up} of ${list.length} online · refreshing every ${POLL/1000}s</span>
     </div>
     ${globalBar()}
-    <div class="fleet-labels" aria-hidden="true"><span>Server / health</span><span>Resources</span><span>Processes</span><span>Actions</span></div>
-    <div class="grid" id="grid">${
-      list.length?list.map(nodeCard).join("")
-      :'<div class="empty"><div class="ic">&#128421;</div><div class="b">No nodes configured</div><div class="h">Add nodes to config.json on the server.</div></div>'
-    }</div>`;
-  wireCards();
+    <div class="kv" id="fleetcount">${fleetCounts(list)}</div>
+    <div class="tw"><table class="ft" aria-label="Nodes">
+      <thead><tr><th>Node</th><th>Status</th><th>CPU</th><th>RAM</th><th>Disk</th><th>Bots</th><th>Fast</th><th class="ac"></th></tr></thead>
+      <tbody>${list.length?list.map(nodeRow).join("")
+        :'<tr><td colspan="8"><div class="empty"><div class="ic">&#128421;</div><div class="b">No nodes configured</div><div class="h">Add nodes to config.json on the server.</div></div></td></tr>'}</tbody>
+    </table></div>`;
+  gridNodes=list;
+  wireFleet();
 }
 async function globalAct(action,btn){
   if(globBusy.has(action))return;
@@ -1563,7 +1655,7 @@ async function tick(){
   if(!status)return;
   if(view==="dashboard"||view==="nodes"){
     await loadStats();
-    if(!diffDash())render()
+    if(view==="dashboard"?!diffFleet():!diffDash())render()
   }
   else if(view==="bots")renderBots();
   else if(view==="settings")renderSettings();
