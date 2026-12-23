@@ -209,6 +209,28 @@ def alive(pid):
         return False
 
 
+def cmdline_matches(pid, cmd):
+    """True when /proc/<pid>/cmdline still looks like this bot's command.
+
+    A pid file outlives the process it names. If the kernel later gives that
+    number to another program, adopting it would hide the dead bot, and a
+    stop/restart would kill the unrelated program. On systems without /proc
+    this falls back to plain liveness.
+    """
+    if not os.path.isdir("/proc"):
+        return True
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return False
+    parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+    if not parts or not cmd:
+        return False
+    names = {os.path.basename(p) for p in parts}
+    return os.path.basename(cmd[-1]) in names
+
+
 def rm_pidfile(name):
     try:
         os.unlink(pidfile(name))
@@ -514,7 +536,7 @@ def main():
                 continue
             if p is None:
                 adopted = read_pid(name)
-                if adopted is not None and alive(adopted):
+                if adopted is not None and alive(adopted) and cmdline_matches(adopted, cmd):
                     procs[name] = Fake(adopted)
                     continue
             if not os.path.isdir(d):
@@ -522,9 +544,14 @@ def main():
             log = open(os.path.join(BASE, "run-%s.log" % name), "a")
             log.write("== start %d %s\n" % (int(now), " ".join(cmd)))
             log.flush()
-            procs[name] = subprocess.Popen(
-                cmd, cwd=d, stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT)
+            try:
+                procs[name] = subprocess.Popen(
+                    cmd, cwd=d, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=subprocess.STDOUT)
+            finally:
+                # The child keeps its own copy of the descriptor; holding this one
+                # open leaks one handle per bot restart until the fd limit is hit.
+                log.close()
             started[name] = now
             try:
                 with open(pidfile(name), "w", encoding="utf-8") as f:
