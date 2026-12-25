@@ -17,8 +17,6 @@ reads_nodes() {
     echo "$out" | while IFS=$'\t' read -r name serial; do
       [ -n "$serial" ] && echo "$serial"
     done
-  else
-    printf 'd45f315a\nRF8MB2B74QR\n'
   fi
 }
 
