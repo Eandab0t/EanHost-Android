@@ -25,3 +25,11 @@ dist/
 *.zip
 *.tar.gz
 SHA256SUMS
+
+# Android (v2/native-hosting)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml

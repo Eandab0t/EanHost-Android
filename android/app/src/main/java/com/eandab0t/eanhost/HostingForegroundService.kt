@@ -1,0 +1,98 @@
+package com.eandab0t.eanhost
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.eandab0t.eanhost.identity.NodeIdentity
+import com.eandab0t.eanhost.net.ClientConfig
+import com.eandab0t.eanhost.net.ConnState
+import com.eandab0t.eanhost.net.EanHubClient
+import com.eandab0t.eanhost.workload.WorkloadSupervisor
+
+/**
+ * Keeps the EAN-Hub connection and registered workloads alive while
+ * the app is backgrounded, using Android's supported foreground-
+ * service API (not a bypass of background-execution limits — see
+ * docs/v2/background-execution.md for what Android still restricts
+ * even with this in place).
+ *
+ * Workloads are supervised by [WorkloadSupervisor] independently of
+ * [EanHubClient]'s connection state: per Part 4, the controller going
+ * offline must not stop an already-running workload.
+ */
+class HostingForegroundService : Service() {
+    companion object {
+        const val CHANNEL_ID = "eanhost_hosting"
+        const val NOTIFICATION_ID = 1
+        @Volatile var supervisor: WorkloadSupervisor? = null
+            private set
+        @Volatile var connState: ConnState = ConnState.DISCONNECTED
+            private set
+    }
+
+    private var client: EanHubClient? = null
+    private var clientThread: Thread? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        supervisor = WorkloadSupervisor()
+        createChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(NOTIFICATION_ID, buildNotification("starting"))
+
+        val host = intent?.getStringExtra("controller_host")
+        val port = intent?.getIntExtra("controller_port", 7443) ?: 7443
+        val pin = intent?.getStringExtra("pinned_fingerprint") ?: ""
+
+        if (host != null && client == null) {
+            val identity = NodeIdentity.loadOrGenerate(applicationContext, Build.MODEL ?: "android-node")
+            val cfg = ClientConfig(host, port, pin)
+            client = EanHubClient(cfg, identity) { state, detail ->
+                connState = state
+                updateNotification(state.name.lowercase() + (detail?.let { ": $it" } ?: ""))
+            }
+            clientThread = Thread { client?.run() }.also { it.isDaemon = true; it.start() }
+        }
+        // START_STICKY: Android restarts this service after it's killed
+        // for resources, which is the documented, supported way to
+        // survive memory pressure — not a guarantee against every OEM's
+        // own battery-optimization kill, which is why Settings must also
+        // surface "exempt from battery optimization" as a user action,
+        // not something this app can force. See docs/v2/background-execution.md.
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        client?.stop()
+        super.onDestroy()
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val chan = NotificationChannel(CHANNEL_ID, "EanHost hosting", NotificationManager.IMPORTANCE_LOW)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(chan)
+        }
+    }
+
+    private fun buildNotification(status: String): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("EanHost")
+            .setContentText("Status: $status")
+            .setSmallIcon(android.R.drawable.ic_menu_manage)
+            .setOngoing(true)
+            .build()
+
+    private fun updateNotification(status: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, buildNotification(status))
+    }
+}

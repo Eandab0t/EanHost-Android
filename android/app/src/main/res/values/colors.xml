@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark graphite design language per Part 5 of the brief — no
+         gradients, no external fonts/assets, system fonts only. -->
+    <color name="graphite_bg">#13161A</color>
+    <color name="graphite_surface">#1C2026</color>
+    <color name="graphite_border">#2A2F36</color>
+    <color name="text_primary">#E7EAEE</color>
+    <color name="text_muted">#8A919C</color>
+    <color name="accent_blue">#4C8DFF</color>
+    <color name="status_green">#3FB950</color>
+    <color name="status_amber">#D9A441</color>
+    <color name="status_red">#E5534B</color>
+</resources>
