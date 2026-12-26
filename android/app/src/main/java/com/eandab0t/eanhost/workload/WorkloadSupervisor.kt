@@ -84,11 +84,29 @@ class WorkloadSupervisor(private val store: WorkloadStore? = null) {
     private val locks = ConcurrentHashMap<String, Any>()
     private fun lockFor(id: String): Any = locks.computeIfAbsent(id) { Any() }
 
+    /** Persists only long-running, operator-registered workloads —
+     * never a one-shot job.submit-driven run (`onJobDone != null`),
+     * per correction #4 (phase2.2 Stage1): a remote job is temporary
+     * by nature and the controller already knows whether it got a
+     * result, so restoring an uncertain one-shot job as if it were a
+     * persistent service would duplicate work after every restart and
+     * blur exactly the distinction this correction asks for. A write
+     * failure here is logged, not silently swallowed (correction #3):
+     * [WorkloadStore.saveAll] now throws on a failed fsync/rename, and
+     * callers of [persist] are in-memory-supervisor code paths where
+     * crashing the whole process over a failed save would be worse
+     * than losing this one persistence attempt, so it's caught and
+     * logged loudly instead. */
     private fun persist() {
-        store?.saveAll(workloads.values.map { inst ->
-            WorkloadStore.Record(inst.spec.id, inst.spec.kind, inst.spec.arg,
-                inst.spec.maxRestarts, inst.spec.timeoutSec, inst.desiredRunning)
-        })
+        val store = store ?: return
+        try {
+            store.saveAll(workloads.values.filter { it.spec.onJobDone == null }.map { inst ->
+                WorkloadStore.Record(inst.spec.id, inst.spec.kind, inst.spec.arg,
+                    inst.spec.maxRestarts, inst.spec.timeoutSec, inst.desiredRunning)
+            })
+        } catch (e: IllegalStateException) {
+            System.err.println("WorkloadSupervisor: failed to durably persist workload state: ${e.message}")
+        }
     }
 
     /** Replays workloads saved by an earlier process and restarts the

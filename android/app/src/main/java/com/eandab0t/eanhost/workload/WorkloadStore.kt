@@ -49,9 +49,7 @@ class WorkloadStore(dir: File) {
                 .put("max_restarts", r.maxRestarts).put("timeout_sec", r.timeoutSec)
                 .put("desired_running", r.desiredRunning))
         }
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(arr.toString())
-        tmp.renameTo(file) // atomic on the same filesystem: never a half-written workloads.json
+        atomicWriteText(file, arr.toString())
     }
 }
 
@@ -96,8 +94,79 @@ class PendingResultStore(dir: File) {
             arr.put(JSONObject().put("job_id", r.jobId).put("outcome", r.outcome)
                 .put("output", r.output).put("exit_code", r.exitCode).put("duration_ms", r.durationMs))
         }
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(arr.toString())
-        tmp.renameTo(file)
+        atomicWriteText(file, arr.toString())
+    }
+}
+
+/**
+ * Durable, bounded ledger of job ids this node has already completed
+ * (correction #2, phase2.2 Stage1): a duplicate job.submit — the
+ * controller retrying a send it never saw acked, or a stray replay —
+ * must never re-execute a job it already ran. [PendingResultStore]
+ * alone isn't enough for this: once a result is acked it's removed
+ * from there, so a very late duplicate after that point would find
+ * nothing to compare against and would re-run. This ledger is kept
+ * (bounded to [maxEntries], oldest dropped first) independently of
+ * acknowledgment, purely to answer "have I already run this job id".
+ */
+class CompletedJobLedger(dir: File, private val maxEntries: Int = 200) {
+    private val file = File(dir, "completed_jobs.json")
+
+    data class Record(val jobId: String, val outcome: String, val output: String, val exitCode: Int, val durationMs: Long)
+
+    @Synchronized
+    fun lookup(jobId: String): Record? = loadAll().find { it.jobId == jobId }
+
+    @Synchronized
+    fun record(r: Record) {
+        val current = loadAll().filterNot { it.jobId == r.jobId }
+        val bounded = (current + r).takeLast(maxEntries)
+        save(bounded)
+    }
+
+    @Synchronized
+    private fun loadAll(): List<Record> {
+        if (!file.exists()) return emptyList()
+        val arr = JSONArray(file.readText())
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Record(o.getString("job_id"), o.getString("outcome"), o.optString("output", ""),
+                o.optInt("exit_code", 0), o.optLong("duration_ms", 0))
+        }
+    }
+
+    private fun save(records: List<Record>) {
+        val arr = JSONArray()
+        for (r in records) {
+            arr.put(JSONObject().put("job_id", r.jobId).put("outcome", r.outcome)
+                .put("output", r.output).put("exit_code", r.exitCode).put("duration_ms", r.durationMs))
+        }
+        atomicWriteText(file, arr.toString())
+    }
+}
+
+/**
+ * Writes [text] to [target] durably: fsync the temp file's contents
+ * to stable storage before the rename, and check (rather than ignore)
+ * both the fsync and the rename's own success (correction #3,
+ * phase2.2 Stage1) — a silently-ignored `renameTo` returning false
+ * previously meant "saved" could actually mean "still holding the
+ * old file," with no error anywhere to say so.
+ */
+internal fun atomicWriteText(target: File, text: String) {
+    val tmp = File(target.parentFile, target.name + ".tmp")
+    try {
+        java.io.FileOutputStream(tmp).use { fos ->
+            fos.write(text.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            fos.fd.sync() // durable on disk before the rename makes it visible
+        }
+    } catch (e: java.io.IOException) {
+        tmp.delete()
+        throw IllegalStateException("failed to durably write ${target.name}: ${e.message}", e)
+    }
+    if (!tmp.renameTo(target)) {
+        tmp.delete()
+        throw IllegalStateException("failed to atomically rename ${tmp.name} to ${target.name} (filesystem rename refused)")
     }
 }

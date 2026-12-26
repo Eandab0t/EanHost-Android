@@ -1,6 +1,7 @@
 package com.eandab0t.eanhost.net
 
 import com.eandab0t.eanhost.identity.AgentIdentity
+import com.eandab0t.eanhost.workload.CompletedJobLedger
 import com.eandab0t.eanhost.workload.PendingResultStore
 import com.eandab0t.eanhost.workload.WorkloadSpec
 import com.eandab0t.eanhost.workload.WorkloadSupervisor
@@ -75,6 +76,7 @@ class EanHubClient(
     private val identity: AgentIdentity,
     private val supervisor: WorkloadSupervisor,
     private val pendingResults: PendingResultStore? = null,
+    private val completedJobs: CompletedJobLedger? = null,
     private val telemetry: (() -> HeartbeatTelemetry)? = null,
     private val onStateChange: (ConnState, String?) -> Unit,
 ) {
@@ -272,6 +274,14 @@ class EanHubClient(
                         applySocketDeadline(ssl, negotiatedIntervalSec)
                     }
                 }
+                Types.JOB_RESULT_ACK -> {
+                    // Only now — the controller's own confirmation that
+                    // it durably committed this result, not merely that
+                    // our socket write succeeded — is it safe to drop
+                    // the durable local copy (correction #1).
+                    val jobId = env.body.optString("job_id", "")
+                    if (jobId.isNotEmpty()) pendingResults?.remove(jobId)
+                }
                 else -> { /* unknown/unhandled types are ignored, same forward-compatibility rule as the Go side */ }
             }
         }
@@ -280,16 +290,18 @@ class EanHubClient(
     /** Resends any job.result the controller never acknowledged,
      * right after a (re)connection is established — correction #5.
      * These can have accumulated from a job that finished while
-     * disconnected, or whose send attempt failed mid-flight. */
+     * disconnected, or whose send attempt failed mid-flight, or one
+     * whose job.result.ack never arrived (correction #1) even though
+     * the write itself succeeded. Removal happens only when the
+     * ack actually arrives (see the JOB_RESULT_ACK case in [serve]),
+     * never here on a merely-successful write. */
     private fun reconcilePendingResults(ssl: SSLSocket, writeLock: Any) {
         val backlog = pendingResults?.loadAll() ?: return
         for (r in backlog) {
             val body = JSONObject()
                 .put("job_id", r.jobId).put("outcome", r.outcome)
                 .put("output", r.output).put("exit_code", r.exitCode).put("duration_ms", r.durationMs)
-            if (sendSigned(ssl, writeLock, Types.JOB_RESULT, body)) {
-                pendingResults.remove(r.jobId)
-            }
+            sendSigned(ssl, writeLock, Types.JOB_RESULT, body)
         }
     }
 
@@ -312,11 +324,25 @@ class EanHubClient(
         val timeoutSec = env.body.optInt("timeout_sec", 0)
         if (jobId.isEmpty()) return
 
+        // Duplicate-delivery protection (correction #2): a job id this
+        // node already finished must never execute again, whatever
+        // triggered the resend — a controller retry after a missed
+        // ack, a stray replay, anything. Resend the stored real result
+        // instead of running it a second time.
+        completedJobs?.lookup(jobId)?.let { done ->
+            pendingResults?.add(PendingResultStore.Record(jobId, done.outcome, done.output, done.exitCode, done.durationMs))
+            val result = JSONObject().put("job_id", jobId).put("outcome", done.outcome)
+                .put("output", done.output).put("exit_code", done.exitCode).put("duration_ms", done.durationMs)
+            sendSigned(ssl, writeLock, Types.JOB_RESULT, result)
+            return
+        }
+
         sendSigned(ssl, writeLock, Types.JOB_STATUS, JSONObject().put("job_id", jobId).put("state", "running"))
 
         val start = System.nanoTime()
         supervisor.register(WorkloadSpec(id = jobId, kind = kind, arg = arg, timeoutSec = timeoutSec, onJobDone = { outcome, output, exitCode ->
             val durationMs = (System.nanoTime() - start) / 1_000_000
+            completedJobs?.record(CompletedJobLedger.Record(jobId, outcome, output, exitCode, durationMs))
             pendingResults?.add(PendingResultStore.Record(jobId, outcome, output, exitCode, durationMs))
             val result = JSONObject()
                 .put("job_id", jobId)
@@ -324,9 +350,10 @@ class EanHubClient(
                 .put("output", output)
                 .put("exit_code", exitCode)
                 .put("duration_ms", durationMs)
-            if (sendSigned(ssl, writeLock, Types.JOB_RESULT, result)) {
-                pendingResults?.remove(jobId)
-            }
+            // Not removed from pendingResults here even on a
+            // successful write: only a real job.result.ack does that
+            // (correction #1) — see the JOB_RESULT_ACK case in [serve].
+            sendSigned(ssl, writeLock, Types.JOB_RESULT, result)
         }))
         supervisor.start(jobId)
     }

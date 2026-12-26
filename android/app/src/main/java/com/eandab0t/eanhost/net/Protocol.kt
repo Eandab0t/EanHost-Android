@@ -85,6 +85,7 @@ object Types {
     const val JOB_RESULT = "job.result"
     const val JOB_CANCEL = "job.cancel"
     const val HEARTBEAT_ACK = "heartbeat.ack"
+    const val JOB_RESULT_ACK = "job.result.ack"
 }
 
 /**

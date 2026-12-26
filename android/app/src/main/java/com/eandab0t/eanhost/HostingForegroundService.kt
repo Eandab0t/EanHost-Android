@@ -14,6 +14,7 @@ import com.eandab0t.eanhost.net.ClientConfig
 import com.eandab0t.eanhost.net.ConnState
 import com.eandab0t.eanhost.net.EanHubClient
 import com.eandab0t.eanhost.telemetry.DeviceTelemetry
+import com.eandab0t.eanhost.workload.CompletedJobLedger
 import com.eandab0t.eanhost.workload.PendingResultStore
 import com.eandab0t.eanhost.workload.WorkloadStore
 import com.eandab0t.eanhost.workload.WorkloadSupervisor
@@ -115,8 +116,9 @@ class HostingForegroundService : Service() {
         val cfg = ClientConfig(host, port, pin, allowTOFU = allowTOFU)
         val telemetry = DeviceTelemetry(applicationContext)
         val pendingResults = PendingResultStore(filesDir)
+        val completedJobs = CompletedJobLedger(filesDir)
         activeConfigKey = configKey
-        client = EanHubClient(cfg, identity, supervisor!!, pendingResults, telemetry::toHeartbeat) { state, detail ->
+        client = EanHubClient(cfg, identity, supervisor!!, pendingResults, completedJobs, telemetry::toHeartbeat) { state, detail ->
             connState = state
             lastError = detail
             nodeId = identity.nodeId
