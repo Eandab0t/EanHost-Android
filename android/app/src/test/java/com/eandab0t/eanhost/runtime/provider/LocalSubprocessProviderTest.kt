@@ -1,0 +1,170 @@
+package com.eandab0t.eanhost.runtime.provider
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+/**
+ * Real-subprocess regression tests for phase2.2 Stage4/Stage6: every
+ * test here starts an ACTUAL `python3`/`node` process on whatever
+ * Linux/JVM host this test runs on — never a simulated status
+ * indicator. These are genuine isolated-process tests, not Android
+ * execution (see LocalSubprocessProvider's class doc and the
+ * completion report's "validation levels" section for why that
+ * distinction matters and is never blurred here).
+ *
+ * Each test skips itself (Assume, not a failure) if the interpreter
+ * genuinely isn't on this machine's PATH — this must never silently
+ * report success for work that never ran; see assertTrue below for
+ * what proves a real process actually executed.
+ */
+class LocalSubprocessProviderTest {
+
+    private fun writeFile(dir: File, name: String, content: String): File {
+        val f = File(dir, name)
+        f.writeText(content)
+        return f
+    }
+
+    @Test
+    fun realPythonAppRunsAndProducesRealStdout() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-echo", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "main.py", "print('hello from a real python subprocess')\n")
+            val manifest = AppManifest(id = "py-echo", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py")
+            assertTrue(python!!.checkCompatibility(manifest).isEmpty())
+            val app = ManagedApp(manifest)
+            python.start(app)
+            val deadline = System.currentTimeMillis() + 5000
+            while (app.state != ProcessState.STOPPED && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            assertEquals(ProcessState.STOPPED, app.state)
+            assertEquals(0, app.lastExitCode)
+            assertTrue("expected the real interpreter's own stdout, got: ${app.stdout.snapshot()}",
+                app.stdout.snapshot().any { it.contains("hello from a real python subprocess") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun realNodeAppRunsAndProducesRealStdout() {
+        val node = LocalSubprocessProvider.node()
+        assumeTrue("node not on PATH in this environment; skipping", node != null)
+        val dir = File.createTempFile("node-echo", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "index.js", "console.log('hello from a real node subprocess');\n")
+            val manifest = AppManifest(id = "node-echo", runtime = AppRuntime.NODE, workingDir = dir, entryPoint = "index.js")
+            val app = ManagedApp(manifest)
+            node!!.start(app)
+            val deadline = System.currentTimeMillis() + 5000
+            while (app.state != ProcessState.STOPPED && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            assertEquals(ProcessState.STOPPED, app.state)
+            assertTrue(app.stdout.snapshot().any { it.contains("hello from a real node subprocess") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun crashedAppRestartsWithBoundedBackoffThenStopsRetrying() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-crash", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "main.py", "import sys; sys.exit(7)\n")
+            val manifest = AppManifest(id = "py-crash", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py", maxRestarts = 2)
+            val app = ManagedApp(manifest)
+            python!!.start(app)
+            val deadline = System.currentTimeMillis() + 15000
+            while (app.state != ProcessState.RESTART_LIMIT_REACHED && System.currentTimeMillis() < deadline) Thread.sleep(100)
+            assertEquals("the bounded restart policy must stop retrying, not crash-loop forever",
+                ProcessState.RESTART_LIMIT_REACHED, app.state)
+            assertEquals(3, app.restartCount.get()) // initial crash + 2 retries = 3 total attempts recorded
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stoppingAnAppTerminatesItsRealChildProcess() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-longrun", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "main.py", "import time\nwhile True:\n    time.sleep(0.2)\n")
+            val manifest = AppManifest(id = "py-longrun", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py")
+            val app = ManagedApp(manifest)
+            python!!.start(app)
+            val startDeadline = System.currentTimeMillis() + 3000
+            while (!python.isChildProcessAlive("py-longrun") && System.currentTimeMillis() < startDeadline) Thread.sleep(50)
+            assertTrue("the real OS process must actually be running before we test stopping it", python.isChildProcessAlive("py-longrun"))
+
+            python.stop(app)
+            assertEquals(ProcessState.STOPPED, app.state)
+            assertTrue("stop() must actually terminate the managed child process, not just flip in-memory state",
+                !python.isChildProcessAlive("py-longrun"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hungAppIsKilledByItsOwnTimeout() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-timeout", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "main.py", "import time\ntime.sleep(60)\n")
+            val manifest = AppManifest(id = "py-timeout", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py", timeoutSec = 1)
+            val app = ManagedApp(manifest)
+            python!!.start(app)
+            val deadline = System.currentTimeMillis() + 10000
+            while (app.state != ProcessState.TIMED_OUT && System.currentTimeMillis() < deadline) Thread.sleep(100)
+            assertEquals(ProcessState.TIMED_OUT, app.state)
+            assertTrue("the hung process must actually be killed, not merely marked timed out",
+                !python.isChildProcessAlive("py-timeout"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pathTraversalEntryPointIsRejectedByCompatibilityCheck() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-traversal", "").also { it.delete(); it.mkdirs() }
+        try {
+            // No file actually needs to exist outside workingDir for
+            // this check: the escaping path itself must be rejected.
+            val manifest = AppManifest(id = "py-traversal", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "../../../etc/passwd")
+            val problems = python!!.checkCompatibility(manifest)
+            assertTrue("a path-traversing entry point must be rejected before anything is started", problems.isNotEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun environmentVariablesArePassedToTheRealProcess() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-env", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "main.py", "import os; print('VALUE=' + os.environ.get('EANHOST_TEST_VAR', 'MISSING'))\n")
+            val manifest = AppManifest(id = "py-env", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py",
+                env = mapOf("EANHOST_TEST_VAR" to "set-by-manifest"))
+            val app = ManagedApp(manifest)
+            python!!.start(app)
+            val deadline = System.currentTimeMillis() + 5000
+            while (app.state != ProcessState.STOPPED && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            assertTrue(app.stdout.snapshot().any { it.contains("VALUE=set-by-manifest") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
