@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.eandab0t.eanhost.identity.ConnectionSettings
 import com.eandab0t.eanhost.identity.NodeIdentity
 import com.eandab0t.eanhost.net.ClientConfig
 import com.eandab0t.eanhost.net.ConnState
@@ -33,6 +34,10 @@ class HostingForegroundService : Service() {
             private set
         @Volatile var connState: ConnState = ConnState.DISCONNECTED
             private set
+        @Volatile var lastError: String? = null
+            private set
+        @Volatile var nodeId: String = ""
+            private set
     }
 
     private var client: EanHubClient? = null
@@ -42,22 +47,37 @@ class HostingForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        supervisor = WorkloadSupervisor()
+        if (supervisor == null) supervisor = WorkloadSupervisor() // correction #10/#11: don't drop registered workloads if the service is merely restarted by the OS while still alive
         createChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, buildNotification("starting"))
 
-        val host = intent?.getStringExtra("controller_host")
-        val port = intent?.getIntExtra("controller_port", 7443) ?: 7443
-        val pin = intent?.getStringExtra("pinned_fingerprint") ?: ""
+        // Correction #11 (phase2.1): auto-restore the saved connection
+        // config on service restart instead of requiring the intent to
+        // carry it every time — a process death (OS memory pressure,
+        // not a user "disconnect") must not strand the agent
+        // unreachable until the user reopens the app and re-enters
+        // settings by hand.
+        val saved = ConnectionSettings.load(applicationContext)
+        val host = intent?.getStringExtra("controller_host") ?: saved?.controllerHost
+        val port = intent?.getIntExtra("controller_port", -1)?.takeIf { it > 0 } ?: saved?.controllerPort ?: 7443
+        val pin = intent?.getStringExtra("pinned_fingerprint") ?: saved?.pinnedFingerprint ?: ""
+        val allowTOFU = intent?.getBooleanExtra("allow_tofu", false) ?: false
+
+        if (intent?.hasExtra("controller_host") == true) {
+            ConnectionSettings(host ?: "", port, pin, saved?.bootRecoveryEnabled ?: false).save(applicationContext)
+        }
 
         if (host != null && client == null) {
             val identity = NodeIdentity.loadOrGenerate(applicationContext, Build.MODEL ?: "android-node")
-            val cfg = ClientConfig(host, port, pin)
-            client = EanHubClient(cfg, identity) { state, detail ->
+            nodeId = identity.nodeId
+            val cfg = ClientConfig(host, port, pin, allowTOFU = allowTOFU)
+            client = EanHubClient(cfg, identity, supervisor!!) { state, detail ->
                 connState = state
+                lastError = detail
+                nodeId = identity.nodeId
                 updateNotification(state.name.lowercase() + (detail?.let { ": $it" } ?: ""))
             }
             clientThread = Thread { client?.run() }.also { it.isDaemon = true; it.start() }
@@ -73,6 +93,7 @@ class HostingForegroundService : Service() {
 
     override fun onDestroy() {
         client?.stop()
+        client = null
         super.onDestroy()
     }
 

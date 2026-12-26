@@ -2,6 +2,8 @@ package com.eandab0t.eanhost.identity
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import org.bouncycastle.crypto.generators.Ed25519KeyPairGenerator
 import org.bouncycastle.crypto.params.Ed25519KeyGenerationParameters
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
@@ -16,20 +18,24 @@ import java.security.SecureRandom
  * display name with the immutable identity a trust decision was made
  * about).
  *
- * Storage: Android's private app SharedPreferences file, which the OS
- * already sandboxes per-app (no other app can read it without root).
- * This is deliberately the same trust model EAN-Hub's own Go agent
- * uses (a 0600 file only the agent's own user can read) — app-private
- * storage is its Android equivalent, not a weaker substitute.
+ * Storage: EncryptedSharedPreferences (AndroidX Security — an
+ * established library, not a hand-rolled cipher), keyed by a key in
+ * the Android Keystore. Phase2.1 correction #3: plain SharedPreferences
+ * was readable by anything with root or a backup-extraction path on
+ * an unencrypted-storage device; this is the standard fix, the same
+ * one Android's own documentation recommends for exactly this case.
+ * The file is also excluded from Android backup/export by
+ * res/xml/backup_rules.xml and data_extraction_rules.xml (correction
+ * #12) as defense in depth, on top of allowBackup="false".
  */
 class NodeIdentity private constructor(
-    var nodeId: String,
-    var displayName: String,
-    val publicKey: Ed25519PublicKeyParameters,
-    val privateKey: Ed25519PrivateKeyParameters,
+    override var nodeId: String,
+    override val displayName: String,
+    override val publicKey: Ed25519PublicKeyParameters,
+    override val privateKey: Ed25519PrivateKeyParameters,
     private val prefs: SharedPreferences,
-) {
-    fun save() {
+) : AgentIdentity {
+    override fun save() {
         prefs.edit()
             .putString(KEY_NODE_ID, nodeId)
             .putString(KEY_DISPLAY_NAME, displayName)
@@ -43,8 +49,19 @@ class NodeIdentity private constructor(
         private const val KEY_DISPLAY_NAME = "display_name"
         private const val KEY_PRIV = "priv_key_b64"
 
+        private fun openPrefs(ctx: Context): SharedPreferences {
+            val masterKey = MasterKey.Builder(ctx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                ctx, PREFS, masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }
+
         fun loadOrGenerate(ctx: Context, defaultDisplayName: String): NodeIdentity {
-            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val prefs = openPrefs(ctx)
             val existingPriv = prefs.getString(KEY_PRIV, null)
             if (existingPriv != null) {
                 val raw = com.eandab0t.eanhost.net.B64.decode(existingPriv)

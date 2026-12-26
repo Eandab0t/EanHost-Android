@@ -12,6 +12,8 @@
 
     <application
         android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="EanHost"
         android:theme="@style/Theme.EanHost"
         android:usesCleartextTraffic="false">

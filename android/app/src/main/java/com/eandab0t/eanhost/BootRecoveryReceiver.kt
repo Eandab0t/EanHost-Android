@@ -3,6 +3,7 @@ package com.eandab0t.eanhost
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.eandab0t.eanhost.identity.ConnectionSettings
 
 /**
  * Boot recovery is opt-in, not automatic: this receiver only checks the
@@ -16,13 +17,12 @@ import android.content.Intent
 class BootRecoveryReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        val prefs = context.getSharedPreferences("eanhost_settings", Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("boot_recovery_enabled", false)) return
-        val host = prefs.getString("controller_host", null) ?: return
+        val saved = ConnectionSettings.load(context) ?: return
+        if (!saved.bootRecoveryEnabled) return
         val svc = Intent(context, HostingForegroundService::class.java)
-        svc.putExtra("controller_host", host)
-        svc.putExtra("controller_port", prefs.getInt("controller_port", 7443))
-        svc.putExtra("pinned_fingerprint", prefs.getString("pinned_fingerprint", ""))
+        svc.putExtra("controller_host", saved.controllerHost)
+        svc.putExtra("controller_port", saved.controllerPort)
+        svc.putExtra("pinned_fingerprint", saved.pinnedFingerprint)
         context.startForegroundService(svc)
     }
 }

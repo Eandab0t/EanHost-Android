@@ -43,6 +43,10 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("androidx.fragment:fragment-ktx:1.8.2")
     implementation("androidx.lifecycle:lifecycle-service:2.8.4")
+    // Encrypted-at-rest storage for the node's private key and saved
+    // controller settings (correction #3/#12, phase2.1 review) — the
+    // established AndroidX library, not a hand-rolled cipher.
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
     // Ed25519 is not available in java.security on API < 33 (Conscrypt
     // only added it there); BouncyCastle is the established, audited
     // provider used across API 24+ rather than reinventing the curve

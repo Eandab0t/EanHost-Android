@@ -84,6 +84,22 @@ object Types {
     const val JOB_STATUS = "job.status"
     const val JOB_RESULT = "job.result"
     const val JOB_CANCEL = "job.cancel"
+    const val HEARTBEAT_ACK = "heartbeat.ack"
+}
+
+/**
+ * Real Unix epoch nanoseconds, matching Go's `time.Now().UnixNano()`.
+ * Correction #1 (phase2.1 review): the envelope's `ts` field was
+ * previously filled with System.nanoTime(), which is a monotonic
+ * clock with an arbitrary, JVM-instance-specific origin — not a wall
+ * clock. It happened to "work" only because nothing on either side
+ * actually validated `ts` against real time; a controller that did
+ * (or any future replay-window check comparing `ts` across the two
+ * processes) would reject every message from this client.
+ */
+fun epochNanos(): Long {
+    val now = java.time.Instant.now()
+    return now.epochSecond * 1_000_000_000L + now.nano
 }
 
 data class Envelope(
@@ -147,9 +163,11 @@ data class Envelope(
 
     companion object {
         fun fromJSON(o: JSONObject): Envelope {
-            val sig = if (o.has("sig") && o.getString("sig").isNotEmpty())
-                com.eandab0t.eanhost.net.B64.decode(o.getString("sig"))
-            else ByteArray(0)
+            // Go's []byte(nil) marshals as JSON null, not "" — org.json's
+            // optString doesn't coalesce JSONObject.NULL (it stringifies
+            // it to the literal text "null"), so check explicitly.
+            val sigRaw = o.opt("sig")
+            val sig = if (sigRaw is String && sigRaw.isNotEmpty()) com.eandab0t.eanhost.net.B64.decode(sigRaw) else ByteArray(0)
             return Envelope(
                 v = o.getString("v"), id = o.getString("id"), node = o.optString("node", ""),
                 type = o.getString("type"), ts = o.getLong("ts"), nonce = o.getString("nonce"),

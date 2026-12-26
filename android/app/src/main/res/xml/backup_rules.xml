@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Correction #12 (phase2.1): allowBackup="false" in the manifest
+     already blocks both cloud auto-backup and device-to-device
+     transfer entirely, so this file is defense in depth, not the
+     primary control — it documents explicitly, for anyone who later
+     flips allowBackup on, that the identity/settings prefs must never
+     be included. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="eanhost_identity.xml" />
+    <exclude domain="sharedpref" path="eanhost_settings.xml" />
+</full-backup-content>
