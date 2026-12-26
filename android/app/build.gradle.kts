@@ -63,3 +63,13 @@ dependencies {
     testImplementation("org.json:json:20231013")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
+
+tasks.withType<Test>().configureEach {
+    // Passes eanhub.interop.required through from -D on the command
+    // line (the CI workflow sets it) so InteropTest can fail the job
+    // instead of silently skipping when its prerequisites are missing
+    // — correction #10, phase2.1 review Part2.
+    System.getProperty("eanhub.interop.required")?.let {
+        systemProperty("eanhub.interop.required", it)
+    }
+}

@@ -8,7 +8,7 @@ import android.widget.TextView
 import androidx.fragment.app.Fragment
 import com.eandab0t.eanhost.HostingForegroundService
 import com.eandab0t.eanhost.R
-import com.eandab0t.eanhost.runtime.RuntimeManager
+import com.eandab0t.eanhost.telemetry.DeviceTelemetry
 
 /** Shared base for the five primary tabs: a title and a monospace body
  * of labeled fields. Real measurements are shown as-is; anything that
@@ -28,30 +28,26 @@ abstract class SimpleFragment(private val titleText: String) : Fragment() {
 
 class HomeFragment : SimpleFragment("Home") {
     override fun body(): String {
-        val rt = Runtime.getRuntime()
-        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+        val telemetry = DeviceTelemetry(requireContext())
         val state = HostingForegroundService.connState
-        val workloads = HostingForegroundService.supervisor?.list()?.size ?: 0
-        return """
-            Node identity:        (not yet enrolled — see Hub tab)
-            Controller connection: ${state.name}
-            CPU usage:             (not yet wired — see docs/v2 compat matrix)
-            App heap used:         ${usedMb} MB  (this process only, not whole-device memory)
-            Running workloads:     $workloads
-            Warnings:              none
-        """.trimIndent()
-    }
-}
-
-class ServersFragment : SimpleFragment("Servers") {
-    override fun body(): String {
+        val nodeId = HostingForegroundService.nodeId
         val workloads = HostingForegroundService.supervisor?.list() ?: emptyList()
-        if (workloads.isEmpty()) {
-            return "No workloads registered yet.\n\nThis milestone ships the safe whitelisted kinds only:\necho, delay, counter — see WorkloadSupervisor.kt."
-        }
-        return workloads.joinToString("\n\n") { w ->
-            "id=${w.spec.id}  kind=${w.spec.kind}  state=${w.state}  restarts=${w.restartCount.get()}/${w.spec.maxRestarts}"
-        }
+        val running = workloads.count { it.state.name == "RUNNING" }
+        val battery = telemetry.batteryPct()
+        val batteryTemp = telemetry.batteryTempC()
+        val cpu = telemetry.cpuPct() // correction #8: always null on this platform — see DeviceTelemetry's doc
+        return """
+            Node identity:          ${nodeId.ifEmpty { "(not yet enrolled — see Hub tab)" }}
+            Controller connection:  ${state.name}
+            Device:                 ${android.os.Build.MODEL} (Android ${android.os.Build.VERSION.RELEASE}, ${System.getProperty("os.arch")})
+            CPU usage:              ${cpu?.let { "%.1f%%".format(it) } ?: "unavailable on this platform"}
+            Memory:                 ${telemetry.memUsedMb()} / ${telemetry.memTotalMb()} MB
+            Storage free:           ${telemetry.storageFreeMb()} / ${telemetry.storageTotalMb()} MB
+            Battery:                ${battery?.let { "$it%" } ?: "unavailable"}${batteryTemp?.let { "  (${"%.1f".format(it)} C)" } ?: ""}
+            App heap used:          ${telemetry.appHeapUsedMb()} MB (this process only)
+            Running workloads:      $running / ${workloads.size} registered
+            Last connection error:  ${HostingForegroundService.lastError ?: "none"}
+        """.trimIndent()
     }
 }
 
@@ -75,20 +71,4 @@ class FilesFragment : SimpleFragment("Files") {
         Project directories, imports, and storage reporting are a
         later increment; see docs/v2/compatibility-matrix.md.
         """.trimIndent()
-}
-
-class HubFragment : SimpleFragment("Hub") {
-    override fun body(): String {
-        val rt = RuntimeManager(requireContext())
-        val termux = if (rt.isTermuxInstalled()) "installed (allow-list not yet confirmed)" else "not installed"
-        return """
-            Controller address:    not configured
-            Enrollment status:     not started
-            Pinned fingerprint:    none
-
-            Termux:                $termux
-            (see docs/v2/termux-licensing-review.md for why this app
-             only talks to Termux over its supported IPC surface)
-        """.trimIndent()
-    }
 }

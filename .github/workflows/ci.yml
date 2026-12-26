@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: ["v2/**"]
+  pull_request:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: eanhost-android
+
+      # The real Go<->Kotlin interop test needs a real compiled
+      # endehubd controller; checking EAN-Hub out alongside this repo
+      # and setting EAN_HUB_REPO/eanhub.interop.required=true means
+      # InteropTest fails this job outright if either prerequisite is
+      # missing, rather than silently skipping (correction #10,
+      # phase2.1 review Part2) — exactly the failure mode a CI job
+      # exists to catch.
+      - uses: actions/checkout@v4
+        with:
+          repository: Eandab0t/EAN-Hub
+          ref: phase1.2/android-interoperability
+          path: ean-hub
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+
+      # This project has no committed Gradle wrapper yet (tracked
+      # separately); setup-gradle provides a `gradle` binary instead.
+      - name: Gradle unit tests (includes the real interop test)
+        working-directory: eanhost-android/android
+        env:
+          EAN_HUB_REPO: ${{ github.workspace }}/ean-hub
+        run: gradle testDebugUnitTest -Deanhub.interop.required=true --no-daemon
+
+      - name: Assemble debug APK
+        working-directory: eanhost-android/android
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eanhost-debug-apk
+          path: eanhost-android/android/app/build/outputs/apk/debug/*.apk

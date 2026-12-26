@@ -3,7 +3,7 @@ package com.eandab0t.eanhost.workload
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-enum class WorkloadState { STOPPED, STARTING, RUNNING, CRASHED, RESTART_LIMIT_REACHED }
+enum class WorkloadState { STOPPED, STARTING, RUNNING, CRASHED, RESTART_LIMIT_REACHED, TIMED_OUT }
 
 /**
  * A workload is one registered, independently supervised task running
@@ -19,6 +19,13 @@ data class WorkloadSpec(
     val kind: String, // "echo" | "delay" | "counter" | "resource_report" — same kind strings EAN-Hub's job.submit uses, so a job can be run as a workload with no translation layer
     val arg: String,
     val maxRestarts: Int = 3,
+    // 0 means no timeout. For a job.submit-driven run this is the
+    // controller's negotiated JobSubmit.TimeoutSec (correction #7,
+    // phase2.1 review Part2): the controller already enforces this on
+    // its own side, but the agent must enforce it too so a hung job
+    // doesn't tie up a supervisor slot forever if the controller's own
+    // enforcement message is lost.
+    val timeoutSec: Int = 0,
     // Set for a one-shot job.submit-driven run (see EanHubClient):
     // called exactly once when the body finishes, crashes, or is
     // cancelled, so the caller can report job.result back to the
@@ -27,12 +34,14 @@ data class WorkloadSpec(
     val onJobDone: ((outcome: String, output: String, exitCode: Int) -> Unit)? = null,
 )
 
-class WorkloadInstance(val spec: WorkloadSpec) {
+class WorkloadInstance(@Volatile var spec: WorkloadSpec) {
     @Volatile var state: WorkloadState = WorkloadState.STOPPED
+    @Volatile var desiredRunning: Boolean = false
     val restartCount = AtomicInteger(0)
     val logLines = ArrayDeque<String>()
     private val logLock = Object()
     @Volatile var thread: Thread? = null
+    @Volatile var timeoutWatcher: Thread? = null
 
     // Bounded log storage: a workload that logs forever must not grow
     // this process's memory without bound. 500 lines per workload is a
@@ -52,10 +61,10 @@ class WorkloadInstance(val spec: WorkloadSpec) {
 
 /**
  * Supervises registered workloads: start/stop/restart, crash recovery
- * with a bounded restart count (not an infinite crash loop), and
- * per-workload logs. Runs each workload's trivial body on its own
- * thread rather than a real process — Phase 1's job kinds (echo/delay)
- * are intentionally this simple; see WorkloadSpec's doc.
+ * with a bounded restart count (not an infinite crash loop), job
+ * timeouts, and per-workload logs. Runs each workload's trivial body
+ * on its own thread rather than a real process — Phase 1's job kinds
+ * (echo/delay) are intentionally this simple; see WorkloadSpec's doc.
  *
  * Lifecycle transitions (start/stop/restart) for a given id are
  * serialized per-instance (correction #9, phase2.1 review): the
@@ -63,15 +72,57 @@ class WorkloadInstance(val spec: WorkloadSpec) {
  * concurrent calls for the same id — e.g. a duplicate job.submit
  * retry arriving while the first is still STARTING — could both pass
  * the "already running" check and both spawn a thread.
+ *
+ * [store], when given, makes registration and desired-state changes
+ * durable (correction #10/#11, phase2.1 review Part2): [restoreFrom]
+ * replays the saved records on process start so workloads survive a
+ * restart, and every [register]/[start]/[stop]/[remove] call that
+ * changes desired state re-saves it.
  */
-class WorkloadSupervisor {
+class WorkloadSupervisor(private val store: WorkloadStore? = null) {
     private val workloads = ConcurrentHashMap<String, WorkloadInstance>()
     private val locks = ConcurrentHashMap<String, Any>()
     private fun lockFor(id: String): Any = locks.computeIfAbsent(id) { Any() }
 
+    private fun persist() {
+        store?.saveAll(workloads.values.map { inst ->
+            WorkloadStore.Record(inst.spec.id, inst.spec.kind, inst.spec.arg,
+                inst.spec.maxRestarts, inst.spec.timeoutSec, inst.desiredRunning)
+        })
+    }
+
+    /** Replays workloads saved by an earlier process and restarts the
+     * ones whose desired state was "running" (correction #11). A
+     * one-shot job (onJobDone != null) is never persisted as a record
+     * worth restoring verbatim here — the controller already knows it
+     * never got a result and will resubmit; restoring it would just
+     * duplicate work after every restart. */
+    fun restoreFrom() {
+        val records = store?.loadAll() ?: return
+        for (r in records) {
+            val inst = register(WorkloadSpec(r.id, r.kind, r.arg, r.maxRestarts, r.timeoutSec))
+            inst.desiredRunning = r.desiredRunning
+            if (r.desiredRunning) start(r.id)
+        }
+    }
+
+    /** Registers [spec]. Idempotent by id (correction #4, phase2.1
+     * review Part2): registering the same id twice while it is
+     * already running or starting is a no-op that returns the
+     * existing instance untouched, rather than silently replacing its
+     * spec out from under a live thread — the previous version
+     * overwrote `workloads[id]` unconditionally, which a duplicate
+     * job.submit retry (the controller resending because its first ack
+     * was lost) would have hit exactly. */
     fun register(spec: WorkloadSpec): WorkloadInstance {
+        workloads[spec.id]?.let { existing ->
+            if (existing.state == WorkloadState.RUNNING || existing.state == WorkloadState.STARTING) {
+                return existing
+            }
+        }
         val inst = WorkloadInstance(spec)
         workloads[spec.id] = inst
+        persist()
         return inst
     }
 
@@ -83,6 +134,7 @@ class WorkloadSupervisor {
         workloads[id]?.thread?.join(2000)
         workloads.remove(id)
         locks.remove(id)
+        persist()
     }
 
     fun start(id: String) {
@@ -95,18 +147,23 @@ class WorkloadSupervisor {
                 return
             }
             inst.state = WorkloadState.STARTING
+            inst.desiredRunning = true
             val t = Thread {
                 inst.state = WorkloadState.RUNNING
                 inst.appendLog("started: kind=${inst.spec.kind} arg=${inst.spec.arg}")
                 try {
                     val output = runBody(inst)
                     inst.state = WorkloadState.STOPPED
+                    inst.desiredRunning = false
                     inst.appendLog("exited cleanly")
                     inst.spec.onJobDone?.invoke("succeeded", output, 0)
                 } catch (_: InterruptedException) {
-                    inst.state = WorkloadState.STOPPED
-                    inst.appendLog("stopped by request")
-                    inst.spec.onJobDone?.invoke("failed", "canceled before completion", 1)
+                    val timedOut = inst.state == WorkloadState.TIMED_OUT
+                    inst.state = if (timedOut) WorkloadState.TIMED_OUT else WorkloadState.STOPPED
+                    if (!timedOut) inst.desiredRunning = false
+                    inst.appendLog(if (timedOut) "timed out after ${inst.spec.timeoutSec}s" else "stopped by request")
+                    inst.spec.onJobDone?.invoke("failed",
+                        if (timedOut) "timed out after ${inst.spec.timeoutSec}s" else "canceled before completion", 1)
                 } catch (e: Exception) {
                     inst.state = WorkloadState.CRASHED
                     inst.appendLog("crashed: ${e.message}")
@@ -114,27 +171,50 @@ class WorkloadSupervisor {
                     // A one-shot job never auto-restarts itself — the
                     // controller decides whether to resubmit — so report
                     // the failure immediately rather than retrying silently.
-                    if (inst.spec.onJobDone != null) {
-                        inst.spec.onJobDone.invoke("failed", e.message ?: "unknown error", 1)
+                    val onDone = inst.spec.onJobDone
+                    if (onDone != null) {
+                        inst.desiredRunning = false
+                        onDone.invoke("failed", e.message ?: "unknown error", 1)
                     } else if (n <= inst.spec.maxRestarts) {
                         inst.appendLog("auto-restarting (attempt $n of ${inst.spec.maxRestarts})")
                         start(id)
                     } else {
                         inst.state = WorkloadState.RESTART_LIMIT_REACHED
+                        inst.desiredRunning = false
                         inst.appendLog("restart limit reached; giving up")
                     }
+                } finally {
+                    inst.timeoutWatcher?.interrupt()
+                    persist()
                 }
             }
             inst.thread = t
             t.isDaemon = true
             t.start()
+
+            if (inst.spec.timeoutSec > 0) {
+                val watcher = Thread {
+                    try {
+                        Thread.sleep(inst.spec.timeoutSec * 1000L)
+                        if (t.isAlive) {
+                            inst.state = WorkloadState.TIMED_OUT
+                            t.interrupt()
+                        }
+                    } catch (_: InterruptedException) { /* workload finished on its own first */ }
+                }
+                watcher.isDaemon = true
+                inst.timeoutWatcher = watcher
+                watcher.start()
+            }
+            persist()
         }
     }
 
     fun stop(id: String) {
         synchronized(lockFor(id)) {
-            workloads[id]?.thread?.interrupt()
+            workloads[id]?.let { it.desiredRunning = false; it.thread?.interrupt() }
         }
+        persist()
     }
 
     fun restart(id: String) {

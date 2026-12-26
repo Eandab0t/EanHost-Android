@@ -13,6 +13,9 @@ import com.eandab0t.eanhost.identity.NodeIdentity
 import com.eandab0t.eanhost.net.ClientConfig
 import com.eandab0t.eanhost.net.ConnState
 import com.eandab0t.eanhost.net.EanHubClient
+import com.eandab0t.eanhost.telemetry.DeviceTelemetry
+import com.eandab0t.eanhost.workload.PendingResultStore
+import com.eandab0t.eanhost.workload.WorkloadStore
 import com.eandab0t.eanhost.workload.WorkloadSupervisor
 
 /**
@@ -38,6 +41,10 @@ class HostingForegroundService : Service() {
             private set
         @Volatile var nodeId: String = ""
             private set
+
+        /** The live config, so a repeated Intent with the same values
+         * is a no-op rather than a needless reconnect — correction #8. */
+        @Volatile private var activeConfigKey: String? = null
     }
 
     private var client: EanHubClient? = null
@@ -47,12 +54,29 @@ class HostingForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        if (supervisor == null) supervisor = WorkloadSupervisor() // correction #10/#11: don't drop registered workloads if the service is merely restarted by the OS while still alive
+        if (supervisor == null) {
+            // correction #10/#11: don't drop registered workloads if the
+            // service is merely restarted by the OS while still alive;
+            // restore anything a previous process had persisted.
+            val store = WorkloadStore(filesDir)
+            supervisor = WorkloadSupervisor(store).also { it.restoreFrom() }
+        }
         createChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, buildNotification("starting"))
+
+        if (intent?.getBooleanExtra("disconnect", false) == true) {
+            client?.stop()
+            clientThread?.join(3000)
+            client = null
+            activeConfigKey = null
+            connState = ConnState.DISCONNECTED
+            updateNotification("disconnected")
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         // Correction #11 (phase2.1): auto-restore the saved connection
         // config on service restart instead of requiring the intent to
@@ -70,18 +94,36 @@ class HostingForegroundService : Service() {
             ConnectionSettings(host ?: "", port, pin, saved?.bootRecoveryEnabled ?: false).save(applicationContext)
         }
 
-        if (host != null && client == null) {
-            val identity = NodeIdentity.loadOrGenerate(applicationContext, Build.MODEL ?: "android-node")
+        if (host == null) return START_STICKY
+
+        val configKey = "$host:$port:$pin:$allowTOFU"
+        // Correction #8 (phase2.1 review Part2): a config change must
+        // actually tear down the old connection before starting the
+        // new one. The previous version's `client == null` guard meant
+        // a second startService() call — e.g. the Hub tab's "Save &
+        // Connect" after editing the host — did nothing at all: the
+        // stale client kept running the old config forever, and a
+        // naive fix (always replace `client`) would instead leak the
+        // old client's socket and heartbeat thread. stop() joins both
+        // before we replace the reference.
+        if (configKey == activeConfigKey && client != null) return START_STICKY
+        client?.stop()
+        clientThread?.join(3000)
+
+        val identity = NodeIdentity.loadOrGenerate(applicationContext, Build.MODEL ?: "android-node")
+        nodeId = identity.nodeId
+        val cfg = ClientConfig(host, port, pin, allowTOFU = allowTOFU)
+        val telemetry = DeviceTelemetry(applicationContext)
+        val pendingResults = PendingResultStore(filesDir)
+        activeConfigKey = configKey
+        client = EanHubClient(cfg, identity, supervisor!!, pendingResults, telemetry::toHeartbeat) { state, detail ->
+            connState = state
+            lastError = detail
             nodeId = identity.nodeId
-            val cfg = ClientConfig(host, port, pin, allowTOFU = allowTOFU)
-            client = EanHubClient(cfg, identity, supervisor!!) { state, detail ->
-                connState = state
-                lastError = detail
-                nodeId = identity.nodeId
-                updateNotification(state.name.lowercase() + (detail?.let { ": $it" } ?: ""))
-            }
-            clientThread = Thread { client?.run() }.also { it.isDaemon = true; it.start() }
+            updateNotification(state.name.lowercase() + (detail?.let { ": $it" } ?: ""))
         }
+        clientThread = Thread { client?.run() }.also { it.isDaemon = true; it.start() }
+
         // START_STICKY: Android restarts this service after it's killed
         // for resources, which is the documented, supported way to
         // survive memory pressure — not a guarantee against every OEM's
@@ -93,7 +135,9 @@ class HostingForegroundService : Service() {
 
     override fun onDestroy() {
         client?.stop()
+        clientThread?.join(3000)
         client = null
+        activeConfigKey = null
         super.onDestroy()
     }
 

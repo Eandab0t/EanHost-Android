@@ -30,9 +30,15 @@ import org.junit.Assert.assertTrue
  * Requires a Go toolchain and the EAN-Hub repo checked out locally —
  * neither is available in every environment this module might be
  * built in (a plain Android contributor's machine has no reason to
- * have the Go repo), so this test skips itself (not a failure) via
- * Assume when EAN_HUB_REPO isn't set or doesn't resolve, rather than
- * making every build of this app depend on a second repository.
+ * have the Go repo), so by default this test skips itself (not a
+ * failure) via Assume when EAN_HUB_REPO isn't set or doesn't resolve.
+ *
+ * Correction #10 (phase2.1 review Part2): a CI job whose entire
+ * purpose is running this test must not get to report green by
+ * silently skipping it — that would make "the interop job passed"
+ * mean nothing. Setting the system property
+ * eanhub.interop.required=true (the CI workflow does this) turns a
+ * missing prerequisite into a hard test failure instead of a skip.
  */
 class InteropTest {
     private fun findOrBuildController(): File? {
@@ -89,7 +95,15 @@ class InteropTest {
     @Test
     fun realEnrollmentHeartbeatAndJobRoundTrip() {
         val bin = findOrBuildController()
-        assumeTrue("EAN-Hub repo/Go toolchain not available in this environment; skipping real interop test", bin != null)
+        val required = System.getProperty("eanhub.interop.required") == "true"
+        if (required) {
+            org.junit.Assert.assertTrue(
+                "eanhub.interop.required=true but the EAN-Hub repo/Go toolchain is unavailable — " +
+                    "this CI job's prerequisites are broken, which must fail the job, not be skipped silently",
+                bin != null)
+        } else {
+            assumeTrue("EAN-Hub repo/Go toolchain not available in this environment; skipping real interop test", bin != null)
+        }
 
         val agentPort = 19600 + (System.nanoTime() % 100).toInt()
         val httpPort = agentPort + 1000
@@ -140,21 +154,28 @@ class InteropTest {
             assertTrue("controller never saw a pending enrollment from the real Kotlin client", approved)
             assertTrue("client never reached CONNECTED after approval (last state: ${lastState.get()})", connectedLatch.await(15, TimeUnit.SECONDS))
 
-            // Real signed heartbeat round trip: wait for the node to
-            // show Connected:true with a real LastSeenAt via the API
-            // (proves the controller actually verified the Kotlin
-            // client's Ed25519 signature on Hello/Heartbeat, not just
-            // that a TCP connection exists).
-            var sawConnected = false
+            // Real signed heartbeat round trip: wait for the node's
+            // LastSeq to actually advance past 0 with a real,
+            // non-placeholder LastMemUsedMB (proves the controller
+            // accepted and stored a real, Ed25519-verified heartbeat
+            // body — not merely that Connected:true flipped, which
+            // only proves the TCP/TLS session is open).
+            var sawRealHeartbeat = false
             for (i in 0 until 30) {
                 val nodesResp = get(base, "/api/nodes", token)
-                if (nodesResp.contains("\"ID\":\"ENDE-JVM-INTEROP\"") && nodesResp.contains("\"Connected\":true")) {
-                    sawConnected = true
-                    break
+                val nodes = org.json.JSONArray(nodesResp)
+                for (j in 0 until nodes.length()) {
+                    val node = nodes.getJSONObject(j)
+                    if (node.optString("ID") == "ENDE-JVM-INTEROP" && node.optBoolean("Connected") &&
+                        node.optLong("LastSeq") >= 1L && node.optLong("LastMemUsedMB") > 0L) {
+                        sawRealHeartbeat = true
+                        break
+                    }
                 }
+                if (sawRealHeartbeat) break
                 Thread.sleep(300)
             }
-            assertTrue("controller API never reported the real Kotlin client as connected", sawConnected)
+            assertTrue("controller never recorded a real heartbeat (LastSeq>=1, LastMemUsedMB>0) from the Kotlin client", sawRealHeartbeat)
 
             // Real job round trip: submit an echo job through the real
             // API, which the real controller sends over the wire as

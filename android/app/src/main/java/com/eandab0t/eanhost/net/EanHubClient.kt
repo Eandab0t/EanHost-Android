@@ -1,6 +1,7 @@
 package com.eandab0t.eanhost.net
 
 import com.eandab0t.eanhost.identity.AgentIdentity
+import com.eandab0t.eanhost.workload.PendingResultStore
 import com.eandab0t.eanhost.workload.WorkloadSpec
 import com.eandab0t.eanhost.workload.WorkloadSupervisor
 import org.json.JSONObject
@@ -33,6 +34,24 @@ data class ClientConfig(
 )
 
 /**
+ * A single heartbeat sample. Nullable fields are metrics this
+ * platform cannot measure right now — the phase2.1 review's explicit
+ * instruction is to represent that honestly rather than send a zero
+ * that reads as "measured and idle." The current wire protocol has no
+ * "unavailable" marker of its own (Go's Heartbeat fields are plain
+ * numbers), so an unavailable field is sent as 0 with that limitation
+ * documented, while the Home UI itself — which is what a human reads —
+ * shows "unavailable" rather than "0%". Fixing the wire protocol to
+ * carry real unavailability is future work, not this milestone's.
+ */
+data class HeartbeatTelemetry(
+    val cpuPct: Double? = null,
+    val memUsedMb: Long? = null,
+    val memTotalMb: Long? = null,
+    val diskFreeMb: Long? = null,
+)
+
+/**
  * Android counterpart to internal/agent/transport.go: dials the
  * controller (the app always initiates — no ADB, no inbound listener),
  * performs the same signed-Hello handshake, and keeps a heartbeat going
@@ -43,11 +62,20 @@ data class ClientConfig(
  * compiled EAN-Hub controller (see src/test/java's InteropTest) — the
  * phase2.1 review's point that this networking code had been compiled
  * but never actually run against the Go side.
+ *
+ * [pendingResults], when given, makes job.result delivery durable
+ * (correction #5, phase2.1 review Part2): a result is recorded before
+ * the send is even attempted, and removed only once the send
+ * succeeds; [reconcilePendingResults] resends any backlog right after
+ * reaching CONNECTED, so a result produced while disconnected (or
+ * lost mid-send) is never silently dropped.
  */
 class EanHubClient(
     private val cfg: ClientConfig,
     private val identity: AgentIdentity,
     private val supervisor: WorkloadSupervisor,
+    private val pendingResults: PendingResultStore? = null,
+    private val telemetry: (() -> HeartbeatTelemetry)? = null,
     private val onStateChange: (ConnState, String?) -> Unit,
 ) {
     @Volatile private var running = false
@@ -121,7 +149,14 @@ class EanHubClient(
         val raw = Socket()
         raw.connect(InetSocketAddress(cfg.controllerHost, cfg.controllerPort), 10_000)
         val ssl = ctx.socketFactory.createSocket(raw, cfg.controllerHost, cfg.controllerPort, true) as SSLSocket
-        ssl.soTimeout = 15_000
+        // Correction #6 (phase2.1 review Part2): the read deadline must
+        // be derived from the actual heartbeat cadence, not a fixed
+        // constant — a negotiated interval longer than a hardcoded
+        // timeout would make every idle period past that constant look
+        // like a dead connection and force a needless reconnect. Start
+        // generous (handshake hasn't negotiated anything yet) and
+        // tighten it in handshake()/serve() once a real interval is known.
+        ssl.soTimeout = 30_000
         ssl.startHandshake()
         socket = ssl
 
@@ -137,6 +172,15 @@ class EanHubClient(
             heartbeatThread?.interrupt()
             heartbeatThread = null
         }
+    }
+
+    /** Sets the socket read deadline to comfortably outlast the given
+     * heartbeat interval (3 missed heartbeats before giving up) —
+     * correction #6. Called whenever the negotiated interval changes,
+     * from the Hello ack and from a later heartbeat.ack. */
+    private fun applySocketDeadline(ssl: SSLSocket, intervalSec: Long) {
+        if (intervalSec <= 0) return
+        ssl.soTimeout = ((intervalSec * 3) * 1000).toInt().coerceAtLeast(5_000)
     }
 
     private fun handshake(ssl: SSLSocket) {
@@ -168,7 +212,10 @@ class EanHubClient(
             identity.save()
         }
         val negotiatedSec = ack.body.optInt("heartbeat_interval_sec", 0)
-        if (negotiatedSec > 0) negotiatedIntervalSec = negotiatedSec.toLong()
+        if (negotiatedSec > 0) {
+            negotiatedIntervalSec = negotiatedSec.toLong()
+            applySocketDeadline(ssl, negotiatedIntervalSec)
+        }
         onStateChange(ConnState.CONNECTED, null)
     }
 
@@ -177,20 +224,24 @@ class EanHubClient(
     private fun serve(ssl: SSLSocket) {
         var seq = 0L
         val writeLock = Object() // same single-writer discipline as the Go agent's writeMu
+
+        reconcilePendingResults(ssl, writeLock)
+
         val hb = Thread {
             try {
                 while (running && !ssl.isClosed) {
                     val intervalMs = if (negotiatedIntervalSec > 0) negotiatedIntervalSec * 1000 else cfg.heartbeatIntervalMs
                     Thread.sleep(intervalMs)
                     seq++
+                    val sample = telemetry?.invoke()
                     val body = JSONObject()
                     body.put("seq", seq)
                     body.put("uptime_sec", 0)
-                    body.put("cpu_pct", 0.0)
+                    body.put("cpu_pct", sample?.cpuPct ?: 0.0)
                     val rt = Runtime.getRuntime()
-                    body.put("mem_used_mb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
-                    body.put("mem_total_mb", rt.maxMemory() / (1024 * 1024))
-                    body.put("disk_free_mb", 0)
+                    body.put("mem_used_mb", sample?.memUsedMb ?: ((rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)))
+                    body.put("mem_total_mb", sample?.memTotalMb ?: (rt.maxMemory() / (1024 * 1024)))
+                    body.put("disk_free_mb", sample?.diskFreeMb ?: 0)
                     val env = Envelope(PROTOCOL_VERSION, UUID.randomUUID().toString(), identity.nodeId,
                         Types.HEARTBEAT, epochNanos(), UUID.randomUUID().toString(), body)
                     env.sign(identity.privateKey)
@@ -216,9 +267,28 @@ class EanHubClient(
                 }
                 Types.HEARTBEAT_ACK -> {
                     val negotiated = env.body.optInt("heartbeat_interval_sec", 0)
-                    if (negotiated > 0) negotiatedIntervalSec = negotiated.toLong()
+                    if (negotiated > 0) {
+                        negotiatedIntervalSec = negotiated.toLong()
+                        applySocketDeadline(ssl, negotiatedIntervalSec)
+                    }
                 }
                 else -> { /* unknown/unhandled types are ignored, same forward-compatibility rule as the Go side */ }
+            }
+        }
+    }
+
+    /** Resends any job.result the controller never acknowledged,
+     * right after a (re)connection is established — correction #5.
+     * These can have accumulated from a job that finished while
+     * disconnected, or whose send attempt failed mid-flight. */
+    private fun reconcilePendingResults(ssl: SSLSocket, writeLock: Any) {
+        val backlog = pendingResults?.loadAll() ?: return
+        for (r in backlog) {
+            val body = JSONObject()
+                .put("job_id", r.jobId).put("outcome", r.outcome)
+                .put("output", r.output).put("exit_code", r.exitCode).put("duration_ms", r.durationMs)
+            if (sendSigned(ssl, writeLock, Types.JOB_RESULT, body)) {
+                pendingResults.remove(r.jobId)
             }
         }
     }
@@ -230,38 +300,50 @@ class EanHubClient(
      * one-shot workload whose [WorkloadSpec.onJobDone] callback
      * reports job.result back to the controller — reusing the same
      * supervised-thread machinery operator-registered workloads use,
-     * not a separate code path.
+     * not a separate code path. The job's timeout_sec (correction #7)
+     * is handed straight to the supervisor, which enforces it
+     * independently of whatever enforcement the controller is also
+     * doing on its own side.
      */
     private fun handleJobSubmit(ssl: SSLSocket, writeLock: Any, env: Envelope) {
         val jobId = env.body.optString("job_id", "")
         val kind = env.body.optString("kind", "")
         val arg = env.body.optString("arg", "")
+        val timeoutSec = env.body.optInt("timeout_sec", 0)
         if (jobId.isEmpty()) return
 
         sendSigned(ssl, writeLock, Types.JOB_STATUS, JSONObject().put("job_id", jobId).put("state", "running"))
 
         val start = System.nanoTime()
-        supervisor.register(WorkloadSpec(id = jobId, kind = kind, arg = arg, onJobDone = { outcome, output, exitCode ->
+        supervisor.register(WorkloadSpec(id = jobId, kind = kind, arg = arg, timeoutSec = timeoutSec, onJobDone = { outcome, output, exitCode ->
             val durationMs = (System.nanoTime() - start) / 1_000_000
+            pendingResults?.add(PendingResultStore.Record(jobId, outcome, output, exitCode, durationMs))
             val result = JSONObject()
                 .put("job_id", jobId)
                 .put("outcome", outcome)
                 .put("output", output)
                 .put("exit_code", exitCode)
                 .put("duration_ms", durationMs)
-            sendSigned(ssl, writeLock, Types.JOB_RESULT, result)
+            if (sendSigned(ssl, writeLock, Types.JOB_RESULT, result)) {
+                pendingResults?.remove(jobId)
+            }
         }))
         supervisor.start(jobId)
     }
 
-    private fun sendSigned(ssl: SSLSocket, writeLock: Any, type: String, body: JSONObject) {
+    /** Returns true if the frame was actually written. A failed send
+     * leaves the caller's durable record in place (correction #5) so
+     * [reconcilePendingResults] retries it on the next connection. */
+    private fun sendSigned(ssl: SSLSocket, writeLock: Any, type: String, body: JSONObject): Boolean {
         val env = Envelope(PROTOCOL_VERSION, UUID.randomUUID().toString(), identity.nodeId, type,
             epochNanos(), UUID.randomUUID().toString(), body)
         env.sign(identity.privateKey)
-        try {
+        return try {
             synchronized(writeLock) { writeFrame(ssl.outputStream, env) }
+            true
         } catch (_: IOException) {
             // connection already gone; the outer reconnect loop will notice and retry
+            false
         }
     }
 
