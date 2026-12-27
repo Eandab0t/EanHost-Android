@@ -277,7 +277,17 @@ class LocalSubprocessProvider(
      * API stubs. Returns null (never a guessed value) if unavailable
      * at runtime. */
     private fun processPid(proc: Process): Long? = try {
-        val m = proc.javaClass.getMethod("pid")
+        // Reflect against the PUBLIC java.lang.Process class itself,
+        // never proc.javaClass: the real runtime type is usually
+        // java.lang.ProcessImpl, an internal, non-exported JDK class
+        // — getMethod() on it still succeeds (the method itself is
+        // public), but invoke() then throws IllegalAccessException
+        // because the DECLARING CLASS isn't accessible across the
+        // module boundary. Process.pid() has existed on the public
+        // Process class itself since Java 9, so this resolves cleanly
+        // while still not requiring this file to call proc.pid()
+        // directly against Android's older compiled API level.
+        val m = Process::class.java.getMethod("pid")
         m.invoke(proc) as? Long
     } catch (_: Exception) { null }
 
@@ -290,23 +300,75 @@ class LocalSubprocessProvider(
      * still terminates the direct child, just not any grandchildren.
      * Structured argv throughout, never a shell string. */
     private fun destroyTree(proc: Process, pid: Long?) {
-        if (pid != null) {
-            try {
-                val pkill = ProcessBuilder("pkill", "-TERM", "-P", pid.toString()).start()
-                pkill.waitFor(3, TimeUnit.SECONDS)
-            } catch (_: Exception) { /* pkill not available; direct-child destroy below still applies */ }
-        }
+        if (pid != null) killDescendants(pid, forcibly = false)
         proc.destroy()
         if (!proc.waitFor(3, TimeUnit.SECONDS)) {
-            if (pid != null) {
-                try {
-                    val pkillForce = ProcessBuilder("pkill", "-KILL", "-P", pid.toString()).start()
-                    pkillForce.waitFor(3, TimeUnit.SECONDS)
-                } catch (_: Exception) { }
-            }
+            if (pid != null) killDescendants(pid, forcibly = true)
             proc.destroyForcibly()
             proc.waitFor(3, TimeUnit.SECONDS)
         }
+    }
+
+    /** Reliability fix (independent review finding: process-tree
+     * termination was solely `pkill -P`, which does nothing at all
+     * when `pkill` isn't installed — common on a minimal container
+     * or Termux userland — silently leaving every grandchild
+     * running). This instead walks `/proc` itself to find every
+     * descendant of [rootPid], recursively, by parsing each
+     * process's own ppid out of `/proc/<pid>/stat` — available on
+     * essentially any Linux kernel, no extra binary required — and
+     * signals each one directly with the much more commonly present
+     * `kill` command, as structured argv (never a shell string).
+     * `pkill -P` is kept as a second, independent attempt afterward:
+     * belt-and-suspenders, not a replacement, since a process this
+     * walk cannot see (one that re-parented before the scan ran) may
+     * still be it's own `-P` pkill target on a system that does have
+     * it installed. */
+    private fun killDescendants(rootPid: Long, forcibly: Boolean) {
+        val signal = if (forcibly) "-KILL" else "-TERM"
+        for (childPid in findDescendantPids(rootPid)) {
+            try {
+                ProcessBuilder("kill", signal, childPid.toString()).start().waitFor(1, TimeUnit.SECONDS)
+            } catch (_: Exception) { /* no /proc, no `kill` binary, or the process already exited; try the next one */ }
+        }
+        try {
+            ProcessBuilder("pkill", signal, "-P", rootPid.toString()).start().waitFor(1, TimeUnit.SECONDS)
+        } catch (_: Exception) { /* pkill not available; the /proc walk above is the primary mechanism now */ }
+    }
+
+    /** Every living process whose ppid chain leads back to [rootPid],
+     * found by reading every numeric entry under `/proc` once and
+     * building a parent->children map — O(processes on the system),
+     * not recursive per-pid /proc reads, so this stays cheap even
+     * with many descendants. Returns an empty set (never throws) on
+     * any platform without a `/proc` filesystem. */
+    private fun findDescendantPids(rootPid: Long): Set<Long> {
+        val procDir = File("/proc")
+        if (!procDir.isDirectory) return emptySet()
+        val childrenOf = HashMap<Long, MutableList<Long>>()
+        for (entry in procDir.listFiles() ?: emptyArray()) {
+            val pid = entry.name.toLongOrNull() ?: continue
+            val stat = File(entry, "stat")
+            val text = try { stat.readText() } catch (_: Exception) { continue }
+            // Format: "pid (comm) state ppid ...". comm can itself
+            // contain spaces/parens, so split on the LAST ')' rather
+            // than on whitespace naively.
+            val afterComm = text.substringAfterLast(')').trim()
+            val fields = afterComm.split(" ")
+            if (fields.size < 2) continue
+            val ppid = fields[1].toLongOrNull() ?: continue
+            childrenOf.getOrPut(ppid) { mutableListOf() }.add(pid)
+        }
+        val result = mutableSetOf<Long>()
+        val queue = ArrayDeque<Long>()
+        queue.add(rootPid)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            for (child in childrenOf[current] ?: emptyList()) {
+                if (result.add(child)) queue.add(child)
+            }
+        }
+        return result
     }
 
     private fun drainInto(stream: java.io.InputStream, log: BoundedLog) {

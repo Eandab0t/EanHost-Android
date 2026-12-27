@@ -191,4 +191,35 @@ class AppManagerTest {
             fx.cleanup()
         }
     }
+
+    // Independent-review finding: "approved remote application
+    // artifact deployment" — a remote deploy op must only ever act
+    // on a file an operator already placed in the device's own
+    // approved-artifacts directory, verified by its ACTUAL content
+    // hash, never a filename or a hash the request merely claims.
+    @Test
+    fun deployApprovedOnlyAcceptsAnArtifactWhoseRealHashMatchesExactly() {
+        val fx = Fixture()
+        assumeTrue("python3 not on PATH; skipping", fx.python != null)
+        val approvedDir = File.createTempFile("approved-artifacts", "").also { it.delete(); it.mkdirs() }
+        try {
+            val zip = validZip("deployed-app", "print('deployed via approved artifact')")
+            val staged = File(approvedDir, "whatever-name.zip")
+            zip.copyTo(staged)
+            val realHash = java.security.MessageDigest.getInstance("SHA-256").digest(staged.readBytes())
+                .joinToString("") { "%02x".format(it) }
+
+            val store = ApprovedArtifactStore(approvedDir)
+            val wrongHashResult = fx.manager.deployApproved("deployed-app", "0".repeat(64), store)
+            assertTrue("a digest that matches nothing staged must be rejected, not silently ignored", wrongHashResult is AppManager.Result.Rejected)
+            assertEquals(null, fx.manager.inspect("deployed-app"))
+
+            val result = fx.manager.deployApproved("deployed-app", realHash, store)
+            assertTrue("the real matching artifact must actually be imported: $result", result is AppManager.Result.Ok)
+            assertEquals(AppRuntime.PYTHON, fx.manager.inspect("deployed-app")?.record?.runtime)
+        } finally {
+            fx.cleanup()
+            approvedDir.deleteRecursively()
+        }
+    }
 }

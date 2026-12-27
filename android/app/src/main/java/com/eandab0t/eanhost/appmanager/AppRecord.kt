@@ -155,3 +155,108 @@ class AppOpPendingStore(private val dir: File) {
         atomicWriteText(file, arr.toString())
     }
 }
+
+/**
+ * Durable, bounded ledger of app-op ids this device has already
+ * EXECUTED — independent review finding (phase2.3): [AppOpPendingStore]
+ * alone only protects a result already reported from being lost; it
+ * does nothing to stop a RETRIED app.op.request (controller retry
+ * after a missed ack, a stray replay, a reconnect racing a slow
+ * response) from running start/stop/restart/remove a second time,
+ * because [EanHubClient.handleAppOpRequest] previously executed
+ * every incoming request unconditionally. This mirrors
+ * [com.eandab0t.eanhost.workload.CompletedJobLedger] exactly — same
+ * bounded-count retention, same "look up before executing, record
+ * after" discipline — rather than inventing a second mechanism.
+ */
+class CompletedAppOpLedger(
+    dir: File,
+    private val maxEntries: Int = 200,
+    private val retentionMs: Long = 24 * 60 * 60 * 1000L,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
+    private val file = File(dir, "completed_app_ops.json")
+
+    data class Record(val opId: String, val appId: String, val op: String, val outcome: String, val reason: String, val recordedAtMs: Long = 0)
+
+    @Synchronized
+    fun lookup(opId: String): Record? = loadAll().find { it.opId == opId }
+
+    /** Same time-primary/count-ceiling retention as
+     * [com.eandab0t.eanhost.workload.CompletedJobLedger], and for the
+     * identical reason: a pure count bound lets a retry storm evict
+     * an op this device already executed, after which the SAME
+     * op_id retried later would run start/stop/restart/remove a
+     * second time instead of being recognized as a replay. */
+    @Synchronized
+    fun record(r: Record) {
+        val now = clock()
+        val stamped = if (r.recordedAtMs != 0L) r else r.copy(recordedAtMs = now)
+        val current = loadAll().filterNot { it.opId == r.opId }
+        val withinWindow = current.filter { now - it.recordedAtMs < retentionMs }
+        save((withinWindow + stamped).takeLast(maxEntries))
+    }
+
+    @Synchronized
+    private fun loadAll(): List<Record> {
+        if (!file.exists()) return emptyList()
+        val arr = JSONArray(file.readText())
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Record(o.getString("op_id"), o.getString("app_id"), o.getString("op"), o.getString("outcome"),
+                o.optString("reason", ""), o.optLong("recorded_at_ms", 0))
+        }
+    }
+
+    private fun save(records: List<Record>) {
+        val arr = JSONArray()
+        for (r in records) {
+            arr.put(JSONObject().put("op_id", r.opId).put("app_id", r.appId).put("op", r.op)
+                .put("outcome", r.outcome).put("reason", r.reason).put("recorded_at_ms", r.recordedAtMs))
+        }
+        file.parentFile?.mkdirs()
+        atomicWriteText(file, arr.toString())
+    }
+}
+
+/**
+ * The device-local, operator-controlled staging area for the
+ * "approved remote application artifact deployment" finding: a
+ * directory an operator places app archives into through an
+ * already-trusted, out-of-band channel (ADB push, physically
+ * copying a file, a future authenticated upload endpoint — never
+ * this store's own job) — an app.op.request naming "deploy" can only
+ * ever trigger import/update of a file already sitting here, and
+ * only after this device independently re-verifies the file's own
+ * SHA-256 matches the digest the controller named. A remote op can
+ * never cause bytes to be fetched or written here itself; it can
+ * only point at something an operator already approved locally.
+ */
+class ApprovedArtifactStore(private val dir: File) {
+    /** Finds the file in [dir] whose ACTUAL content hash — recomputed
+     * here, never trusted from a filename or a cached value — equals
+     * [sha256Hex] (case-insensitive). Returns null if none matches,
+     * including when [dir] doesn't exist. */
+    fun resolve(sha256Hex: String): File? {
+        val wanted = sha256Hex.lowercase()
+        val files = dir.listFiles() ?: return null
+        for (f in files) {
+            if (!f.isFile) continue
+            if (sha256Of(f) == wanted) return f
+        }
+        return null
+    }
+
+    private fun sha256Of(f: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        f.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}

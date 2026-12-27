@@ -2,6 +2,8 @@ package com.eandab0t.eanhost.net
 
 import com.eandab0t.eanhost.appmanager.AppManager
 import com.eandab0t.eanhost.appmanager.AppOpPendingStore
+import com.eandab0t.eanhost.appmanager.ApprovedArtifactStore
+import com.eandab0t.eanhost.appmanager.CompletedAppOpLedger
 import com.eandab0t.eanhost.identity.AgentIdentity
 import com.eandab0t.eanhost.runtime.provider.AppRuntime
 import com.eandab0t.eanhost.workload.CompletedJobLedger
@@ -87,6 +89,8 @@ class EanHubClient(
     // each is actually acked, same discipline as job.result above.
     private val appManager: AppManager? = null,
     private val appOpPending: AppOpPendingStore? = null,
+    private val completedAppOps: CompletedAppOpLedger? = null,
+    private val approvedArtifacts: ApprovedArtifactStore? = null,
     private val telemetry: (() -> HeartbeatTelemetry)? = null,
     private val onStateChange: (ConnState, String?) -> Unit,
 ) {
@@ -374,11 +378,34 @@ class EanHubClient(
         val confirmed = env.body.optBoolean("confirmed", false)
         if (opId.isEmpty() || appId.isEmpty()) return
 
+        // Durable dedup (independent review finding): a RETRIED
+        // app.op.request — the controller resending after a missed
+        // ack, a stray replay, a reconnect racing a slow response —
+        // must never execute start/stop/restart/remove a second
+        // time. Look up the stored outcome and just resend it,
+        // exactly like handleJobSubmit already does for jobs.
+        completedAppOps?.lookup(opId)?.let { done ->
+            appOpPending?.add(AppOpPendingStore.Record(opId, done.appId, done.op, done.outcome, done.reason))
+            val body = JSONObject().put("op_id", opId).put("app_id", done.appId).put("op", done.op)
+                .put("outcome", done.outcome).put("reason", done.reason)
+            sendSigned(ssl, writeLock, Types.APP_OP_RESULT, body)
+            return
+        }
+
         val result = when (op) {
             "start" -> am.start(appId)
             "stop" -> am.stop(appId)
             "restart" -> am.restart(appId)
             "remove" -> am.remove(appId, confirmed)
+            "deploy" -> {
+                val approved = approvedArtifacts
+                val sha256 = env.body.optString("artifact_sha256", "")
+                when {
+                    approved == null -> AppManager.Result.Rejected("this device has no approved-artifacts store configured")
+                    sha256.isEmpty() -> AppManager.Result.Rejected("deploy requires artifact_sha256")
+                    else -> am.deployApproved(appId, sha256, approved)
+                }
+            }
             else -> AppManager.Result.Rejected("unknown operation '$op'")
         }
         val outcome: String
@@ -387,6 +414,7 @@ class EanHubClient(
             is AppManager.Result.Ok -> { outcome = "succeeded"; reason = "" }
             is AppManager.Result.Rejected -> { outcome = "failed"; reason = result.reason }
         }
+        completedAppOps?.record(CompletedAppOpLedger.Record(opId, appId, op, outcome, reason))
         appOpPending?.add(AppOpPendingStore.Record(opId, appId, op, outcome, reason))
         val body = JSONObject().put("op_id", opId).put("app_id", appId).put("op", op)
             .put("outcome", outcome).put("reason", reason)

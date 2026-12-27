@@ -109,6 +109,20 @@ class AppManager(
         return doDeploy(appId, zip, env, maxRestarts, timeoutSec, isUpdate = false)
     }
 
+    /** Executes an approved remote "deploy" op (independent-review
+     * finding): resolves [sha256Hex] against [approvedArtifacts], a
+     * device-local staging area only an operator can place files
+     * into — never this call, and never anything reachable from the
+     * wire — then imports it as a new app or updates an existing one
+     * depending on whether [appId] is already registered. Rejects
+     * cleanly (never silently does nothing) if no approved artifact
+     * matches that exact digest. */
+    fun deployApproved(appId: String, sha256Hex: String, approvedArtifacts: ApprovedArtifactStore): Result {
+        val artifact = approvedArtifacts.resolve(sha256Hex)
+            ?: return Result.Rejected("no locally-approved artifact matches sha256 $sha256Hex — an operator must stage it first")
+        return if (store.get(appId) != null) update(artifact, appId) else importApp(artifact, appId)
+    }
+
     /** Updates an already-registered application's code, preserving
      * its environment values, restart policy and desired running
      * state (phase2.2 Stage5 / phase2.3 §8.2: "updating an existing

@@ -109,18 +109,40 @@ class PendingResultStore(dir: File) {
  * (bounded to [maxEntries], oldest dropped first) independently of
  * acknowledgment, purely to answer "have I already run this job id".
  */
-class CompletedJobLedger(dir: File, private val maxEntries: Int = 200) {
+class CompletedJobLedger(
+    dir: File,
+    private val maxEntries: Int = 200,
+    private val retentionMs: Long = 24 * 60 * 60 * 1000L,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
     private val file = File(dir, "completed_jobs.json")
 
-    data class Record(val jobId: String, val outcome: String, val output: String, val exitCode: Int, val durationMs: Long)
+    data class Record(val jobId: String, val outcome: String, val output: String, val exitCode: Int, val durationMs: Long, val recordedAtMs: Long = 0)
 
     @Synchronized
     fun lookup(jobId: String): Record? = loadAll().find { it.jobId == jobId }
 
+    /**
+     * Independent review finding: a purely count-bounded ledger (the
+     * last 200 entries, full stop) meant a burst of more than
+     * [maxEntries] completed jobs silently evicted an OLDER job's
+     * dedup record — after which a retried job.submit for that same
+     * job_id would be executed a SECOND time, not recognized as a
+     * replay, because nothing here remembered it had already run.
+     * Retention is now primarily time-based ([retentionMs], default
+     * 24h — long enough to outlast any realistic ack-retry window):
+     * an entry is kept as long as it's within that window, with
+     * [maxEntries] only as a hard ceiling against unbounded growth
+     * under a pathological retry storm (oldest evicted first once
+     * over the ceiling, never silently below the time window).
+     */
     @Synchronized
     fun record(r: Record) {
+        val now = clock()
+        val stamped = if (r.recordedAtMs != 0L) r else r.copy(recordedAtMs = now)
         val current = loadAll().filterNot { it.jobId == r.jobId }
-        val bounded = (current + r).takeLast(maxEntries)
+        val withinWindow = current.filter { now - it.recordedAtMs < retentionMs }
+        val bounded = (withinWindow + stamped).takeLast(maxEntries)
         save(bounded)
     }
 
@@ -131,7 +153,7 @@ class CompletedJobLedger(dir: File, private val maxEntries: Int = 200) {
         return (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             Record(o.getString("job_id"), o.getString("outcome"), o.optString("output", ""),
-                o.optInt("exit_code", 0), o.optLong("duration_ms", 0))
+                o.optInt("exit_code", 0), o.optLong("duration_ms", 0), o.optLong("recorded_at_ms", 0))
         }
     }
 
@@ -139,7 +161,8 @@ class CompletedJobLedger(dir: File, private val maxEntries: Int = 200) {
         val arr = JSONArray()
         for (r in records) {
             arr.put(JSONObject().put("job_id", r.jobId).put("outcome", r.outcome)
-                .put("output", r.output).put("exit_code", r.exitCode).put("duration_ms", r.durationMs))
+                .put("output", r.output).put("exit_code", r.exitCode).put("duration_ms", r.durationMs)
+                .put("recorded_at_ms", r.recordedAtMs))
         }
         atomicWriteText(file, arr.toString())
     }

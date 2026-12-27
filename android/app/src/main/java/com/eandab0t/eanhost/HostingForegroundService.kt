@@ -8,16 +8,23 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.eandab0t.eanhost.appmanager.AppManager
+import com.eandab0t.eanhost.appmanager.AppOpPendingStore
+import com.eandab0t.eanhost.appmanager.ApprovedArtifactStore
+import com.eandab0t.eanhost.appmanager.CompletedAppOpLedger
 import com.eandab0t.eanhost.identity.ConnectionSettings
 import com.eandab0t.eanhost.identity.NodeIdentity
 import com.eandab0t.eanhost.net.ClientConfig
 import com.eandab0t.eanhost.net.ConnState
 import com.eandab0t.eanhost.net.EanHubClient
+import com.eandab0t.eanhost.runtime.provider.AppRuntime
+import com.eandab0t.eanhost.runtime.provider.LocalSubprocessProvider
 import com.eandab0t.eanhost.telemetry.DeviceTelemetry
 import com.eandab0t.eanhost.workload.CompletedJobLedger
 import com.eandab0t.eanhost.workload.PendingResultStore
 import com.eandab0t.eanhost.workload.WorkloadStore
 import com.eandab0t.eanhost.workload.WorkloadSupervisor
+import java.io.File
 
 /**
  * Keeps the EAN-Hub connection and registered workloads alive while
@@ -35,6 +42,8 @@ class HostingForegroundService : Service() {
         const val CHANNEL_ID = "eanhost_hosting"
         const val NOTIFICATION_ID = 1
         @Volatile var supervisor: WorkloadSupervisor? = null
+            private set
+        @Volatile var appManager: AppManager? = null
             private set
         @Volatile var connState: ConnState = ConnState.DISCONNECTED
             private set
@@ -61,6 +70,28 @@ class HostingForegroundService : Service() {
             // restore anything a previous process had persisted.
             val store = WorkloadStore(filesDir)
             supervisor = WorkloadSupervisor(store).also { it.restoreFrom() }
+        }
+        if (appManager == null) {
+            // §8.3/§8.4 integration: AppManager now actually backs the
+            // real foreground service, not only test construction.
+            // Providers are discovered fresh (never assumed present) —
+            // an unavailable runtime (no python3/node on this device)
+            // is simply not offered, never faked as working.
+            val providers = buildMap<AppRuntime, com.eandab0t.eanhost.runtime.provider.RuntimeProvider> {
+                LocalSubprocessProvider.python()?.let { put(AppRuntime.PYTHON, it) }
+                LocalSubprocessProvider.node()?.let { put(AppRuntime.NODE, it) }
+            }
+            appManager = AppManager(
+                appsRoot = File(filesDir, "apps"),
+                dataRoot = File(filesDir, "apps_data"),
+                envDir = File(filesDir, "apps_env"),
+                stateDir = File(filesDir, "apps_state"),
+                providers = providers,
+            )
+            // Independent-review contract: a crash/kill that left an
+            // operation mid-flight must come back as "uncertain," never
+            // silently re-started — see AppManager.recoverAfterRestart.
+            appManager?.recoverAfterRestart()
         }
         createChannel()
     }
@@ -117,8 +148,15 @@ class HostingForegroundService : Service() {
         val telemetry = DeviceTelemetry(applicationContext)
         val pendingResults = PendingResultStore(filesDir)
         val completedJobs = CompletedJobLedger(filesDir)
+        val appOpPending = AppOpPendingStore(File(filesDir, "apps_state"))
+        val completedAppOps = CompletedAppOpLedger(File(filesDir, "apps_state"))
+        val approvedArtifacts = ApprovedArtifactStore(File(filesDir, "approved_artifacts"))
         activeConfigKey = configKey
-        client = EanHubClient(cfg, identity, supervisor!!, pendingResults, completedJobs, telemetry = telemetry::toHeartbeat) { state, detail ->
+        client = EanHubClient(
+            cfg, identity, supervisor!!, pendingResults, completedJobs,
+            appManager = appManager, appOpPending = appOpPending, completedAppOps = completedAppOps,
+            approvedArtifacts = approvedArtifacts, telemetry = telemetry::toHeartbeat,
+        ) { state, detail ->
             connState = state
             lastError = detail
             nodeId = identity.nodeId

@@ -126,6 +126,12 @@ class LocalSubprocessProviderTest {
             val deadline = System.currentTimeMillis() + 10000
             while (app.state != ProcessState.TIMED_OUT && System.currentTimeMillis() < deadline) Thread.sleep(100)
             assertEquals(ProcessState.TIMED_OUT, app.state)
+            // app.state flips to TIMED_OUT before destroyTree() is even
+            // called (see the timeout watcher thread), so the kill
+            // itself is still in flight the instant this is observed —
+            // give it its own deadline rather than racing it.
+            val killDeadline = System.currentTimeMillis() + 5000
+            while (python.isChildProcessAlive("py-timeout") && System.currentTimeMillis() < killDeadline) Thread.sleep(50)
             assertTrue("the hung process must actually be killed, not merely marked timed out",
                 !python.isChildProcessAlive("py-timeout"))
         } finally {
@@ -234,6 +240,50 @@ class LocalSubprocessProviderTest {
             val deadline = System.currentTimeMillis() + 5000
             while (app.state != ProcessState.STOPPED && System.currentTimeMillis() < deadline) Thread.sleep(50)
             assertTrue(app.stdout.snapshot().any { it.contains("VALUE=set-by-manifest") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // Independent-review finding: process-tree termination relied
+    // solely on `pkill -P`, which silently does nothing on a system
+    // without `pkill` installed, leaving every grandchild running.
+    // This spawns a REAL grandchild (the managed process itself
+    // forks a child via subprocess.Popen) and proves stop() actually
+    // reaps it, exercising the new /proc-walk-based kill path.
+    @Test
+    fun stoppingAnAppTerminatesARealGrandchildProcessItSpawnedItself() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        assumeTrue("/proc not present on this platform; skipping", File("/proc").isDirectory)
+        val dir = File.createTempFile("py-grandchild", "").also { it.delete(); it.mkdirs() }
+        val pidFile = File(dir, "grandchild.pid")
+        try {
+            writeFile(dir, "main.py", """
+                import subprocess, time
+                child = subprocess.Popen(['sleep', '120'])
+                with open('${pidFile.absolutePath}', 'w') as f:
+                    f.write(str(child.pid))
+                while True:
+                    time.sleep(0.2)
+            """.trimIndent())
+            val manifest = AppManifest(id = "py-grandchild", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py")
+            val app = ManagedApp(manifest)
+            python!!.start(app)
+
+            val deadline = System.currentTimeMillis() + 5000
+            while (!pidFile.exists() && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            assertTrue("the managed process must have actually spawned and recorded its own child's real pid", pidFile.exists())
+            val grandchildPid = pidFile.readText().trim().toLong()
+            assertTrue("the grandchild must actually be alive before we test stopping it",
+                File("/proc/$grandchildPid").isDirectory)
+
+            python.stop(app)
+
+            val stopDeadline = System.currentTimeMillis() + 5000
+            while (File("/proc/$grandchildPid").isDirectory && System.currentTimeMillis() < stopDeadline) Thread.sleep(100)
+            assertTrue("stop() must terminate the whole process tree, including a grandchild the managed process spawned itself, not just its direct child",
+                !File("/proc/$grandchildPid").isDirectory)
         } finally {
             dir.deleteRecursively()
         }
