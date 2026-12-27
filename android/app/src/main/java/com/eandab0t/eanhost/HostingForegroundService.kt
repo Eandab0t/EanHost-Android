@@ -19,6 +19,9 @@ import com.eandab0t.eanhost.net.ConnState
 import com.eandab0t.eanhost.net.EanHubClient
 import com.eandab0t.eanhost.runtime.provider.AppRuntime
 import com.eandab0t.eanhost.runtime.provider.LocalSubprocessProvider
+import com.eandab0t.eanhost.runtime.provider.TermuxRunnerClient
+import com.eandab0t.eanhost.runtime.provider.TermuxSupervisedProvider
+import com.eandab0t.eanhost.runtime.provider.selectProviders
 import com.eandab0t.eanhost.telemetry.DeviceTelemetry
 import com.eandab0t.eanhost.workload.CompletedJobLedger
 import com.eandab0t.eanhost.workload.PendingResultStore
@@ -41,6 +44,12 @@ class HostingForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "eanhost_hosting"
         const val NOTIFICATION_ID = 1
+        // The fixed port the installed-into-Termux workload_runner.py
+        // is expected to listen on (see that script's own argv[1]
+        // handling) — fixed, not ephemeral, because production has no
+        // way to read back an ephemeral port a RUN_COMMAND-launched
+        // process printed to its own stdout.
+        const val TERMUX_RUNNER_PORT = 8733
         @Volatile var supervisor: WorkloadSupervisor? = null
             private set
         @Volatile var appManager: AppManager? = null
@@ -77,10 +86,20 @@ class HostingForegroundService : Service() {
             // Providers are discovered fresh (never assumed present) —
             // an unavailable runtime (no python3/node on this device)
             // is simply not offered, never faked as working.
-            val providers = buildMap<AppRuntime, com.eandab0t.eanhost.runtime.provider.RuntimeProvider> {
-                LocalSubprocessProvider.python()?.let { put(AppRuntime.PYTHON, it) }
-                LocalSubprocessProvider.node()?.let { put(AppRuntime.NODE, it) }
-            }
+            // Phase2.4's remaining piece: TermuxSupervisedProvider is now
+            // actually registered here, not only reachable from tests.
+            // selectProviders() pings the real runner before trusting it
+            // at all — an operator who never installed/started the
+            // companion runner (see
+            // assets/termux/workload_runner.py's own docstring for that
+            // one-time step) simply falls back to LocalSubprocessProvider,
+            // never a fabricated "Termux is hosting this" claim.
+            val termuxProvider = TermuxSupervisedProvider(TermuxRunnerClient(port = TERMUX_RUNNER_PORT))
+            val providers = selectProviders(
+                termux = termuxProvider,
+                localPython = LocalSubprocessProvider.python(),
+                localNode = LocalSubprocessProvider.node(),
+            )
             appManager = AppManager(
                 appsRoot = File(filesDir, "apps"),
                 dataRoot = File(filesDir, "apps_data"),
