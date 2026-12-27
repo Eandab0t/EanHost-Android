@@ -51,24 +51,3 @@ class HomeFragment : SimpleFragment("Home") {
     }
 }
 
-class TerminalFragment : SimpleFragment("Terminal") {
-    override fun body(): String =
-        """
-        Local diagnostic console (safe commands only).
-
-        This milestone does not yet wire input; a PTY-backed terminal
-        is evaluated for a later increment per the brief. No remote
-        shell access is exposed through EAN-Hub in any milestone.
-        """.trimIndent()
-}
-
-class FilesFragment : SimpleFragment("Files") {
-    override fun body(): String =
-        """
-        Application-scoped storage only (this app's own sandboxed
-        directory) — no broad filesystem access requested.
-
-        Project directories, imports, and storage reporting are a
-        later increment; see docs/v2/compatibility-matrix.md.
-        """.trimIndent()
-}
