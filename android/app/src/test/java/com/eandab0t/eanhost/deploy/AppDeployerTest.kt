@@ -128,6 +128,52 @@ class AppDeployerTest {
     }
 
     @Test
+    fun unsafeApplicationIdIsRejectedBeforeTouchingTheFilesystem_stage8_1() {
+        val root = File.createTempFile("deploy-root", "").also { it.delete(); it.mkdirs() }
+        try {
+            val zip = buildZip(mapOf("app.json" to validManifest("x").toByteArray(), "main.py" to "pass".toByteArray()))
+            val result = AppDeployer(root).import(zip, "../../etc/evil")
+            assertTrue("a path-traversal application id must be rejected", result is DeployResult.Rejected)
+            assertTrue("rejecting an unsafe id must not create anything under the parent of appsRoot",
+                root.parentFile.listFiles { f -> f.name.contains("etc") }?.isEmpty() != false)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun archiveWithTooManyEntriesIsRejected_stage8_1() {
+        val root = File.createTempFile("deploy-root", "").also { it.delete(); it.mkdirs() }
+        try {
+            val entries = (1..50).associate { "f$it.txt" to "x".toByteArray() } +
+                mapOf("app.json" to validManifest("zipbomb").toByteArray(), "main.py" to "pass".toByteArray())
+            val zip = buildZip(entries)
+            val result = AppDeployer(root, maxEntryCount = 10).import(zip, "zipbomb")
+            assertTrue("an archive over the configured entry-count limit must be rejected", result is DeployResult.Rejected)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun dataDirectorySurvivesAcrossCodeUpdatesUnlikeTheAppDirectory_stage8_1() {
+        val root = File.createTempFile("deploy-root", "").also { it.delete(); it.mkdirs() }
+        try {
+            val deployer = AppDeployer(root)
+            deployer.import(buildZip(mapOf("app.json" to validManifest("db-app").toByteArray(), "main.py" to "pass".toByteArray())), "db-app")
+            val dataDir = deployer.dataDirFor("db-app")
+            File(dataDir, "state.db").writeText("important data")
+
+            deployer.import(buildZip(mapOf("app.json" to validManifest("db-app").toByteArray(), "main.py" to "pass # v2".toByteArray())), "db-app")
+
+            assertTrue("a code update must never touch the app's separate data directory",
+                File(deployer.dataDirFor("db-app"), "state.db").readText() == "important data")
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun rollbackRestoresThePreviousVersion() {
         val root = File.createTempFile("deploy-root", "").also { it.delete(); it.mkdirs() }
         try {

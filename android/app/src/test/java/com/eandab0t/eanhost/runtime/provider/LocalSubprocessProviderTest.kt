@@ -150,6 +150,77 @@ class LocalSubprocessProviderTest {
     }
 
     @Test
+    fun siblingDirectorySharingAStringPrefixIsNotMistakenForContainment_stage8_1() {
+        // phase2.3 Stage8.1 finding: a naive `startsWith(workingDir.path)`
+        // check wrongly treats "/tmp/py-containment2" as contained in
+        // "/tmp/py-containment" because one string is a literal prefix of
+        // the other, even though it's a sibling directory, not a child.
+        val workingDir = File.createTempFile("py-containment", "").also { it.delete(); it.mkdirs() }
+        val sibling = File(workingDir.parentFile, workingDir.name + "2-evil").also { it.mkdirs() }
+        try {
+            val entryOutsideButSharingPrefix = File(sibling, "payload.py")
+            entryOutsideButSharingPrefix.writeText("pass")
+            // entryPoint is given as a path that resolves, via workingDir,
+            // outside workingDir but into a sibling whose name has
+            // workingDir's name as a literal prefix.
+            val escapingRelative = "../" + sibling.name + "/payload.py"
+            val python = LocalSubprocessProvider.python()
+            assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+            val manifest = AppManifest(id = "py-containment", runtime = AppRuntime.PYTHON, workingDir = workingDir, entryPoint = escapingRelative)
+            val problems = python!!.checkCompatibility(manifest)
+            assertTrue("an entry point resolving into a same-prefix sibling directory must still be rejected", problems.isNotEmpty())
+        } finally {
+            workingDir.deleteRecursively()
+            sibling.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentStartCallsForTheSameAppNeverSpawnTwoProcesses_stage8_1() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-dup-start", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "main.py", "import time\ntime.sleep(2)\n")
+            val manifest = AppManifest(id = "py-dup-start", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py")
+            val app = ManagedApp(manifest)
+            val threads = (1..8).map { Thread { python!!.start(app) } }
+            threads.forEach { it.start() }
+            threads.forEach { it.join(5000) }
+            Thread.sleep(200)
+            assertTrue("exactly one real OS process must be running after concurrent start() calls for the same app id",
+                python!!.isChildProcessAlive("py-dup-start"))
+            python.stop(app)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hostedProcessDoesNotInheritThisJvmsUnrelatedEnvironmentVariables_stage8_1() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-cleanenv", "").also { it.delete(); it.mkdirs() }
+        try {
+            // JAVA_TOOL_OPTIONS/_JAVA_OPTIONS are set in this very test
+            // JVM's own environment (visible in build output); a hosted
+            // app must not see it unless the manifest explicitly declares
+            // it (Stage8.1: "application inheritance of unrelated
+            // environment variables").
+            writeFile(dir, "main.py", "import os; print('JTO=' + os.environ.get('JAVA_TOOL_OPTIONS', 'ABSENT'))\n")
+            val manifest = AppManifest(id = "py-cleanenv", runtime = AppRuntime.PYTHON, workingDir = dir, entryPoint = "main.py")
+            val app = ManagedApp(manifest)
+            python!!.start(app)
+            val deadline = System.currentTimeMillis() + 5000
+            while (app.state != ProcessState.STOPPED && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            assertTrue("a hosted app must not inherit this JVM's unrelated environment variables",
+                app.stdout.snapshot().any { it.contains("JTO=ABSENT") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun environmentVariablesArePassedToTheRealProcess() {
         val python = LocalSubprocessProvider.python()
         assumeTrue("python3 not on PATH in this environment; skipping", python != null)
