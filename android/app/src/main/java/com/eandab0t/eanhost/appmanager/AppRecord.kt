@@ -108,3 +108,50 @@ class AppRecordStore(private val dir: File) {
         )
     }
 }
+
+/**
+ * Durable record of app-op results this device has sent but the
+ * controller hasn't yet acknowledged — the AppOp equivalent of
+ * [com.eandab0t.eanhost.workload.PendingResultStore], same reasoning
+ * (phase2.2 Stage1 correction #1, reused rather than re-invented for
+ * phase2.3 §8.3): a successful socket write proves the bytes left
+ * this device, not that the controller's store ever saw them.
+ * Removed only when the matching app.op.ack actually arrives.
+ */
+class AppOpPendingStore(private val dir: File) {
+    private val file = File(dir, "pending_app_ops.json")
+
+    data class Record(val opId: String, val appId: String, val op: String, val outcome: String, val reason: String)
+
+    @Synchronized
+    fun loadAll(): List<Record> {
+        if (!file.exists()) return emptyList()
+        val arr = JSONArray(file.readText())
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Record(o.getString("op_id"), o.getString("app_id"), o.getString("op"), o.getString("outcome"), o.optString("reason", ""))
+        }
+    }
+
+    @Synchronized
+    fun add(r: Record) {
+        val current = loadAll().filterNot { it.opId == r.opId }
+        save(current + r)
+    }
+
+    @Synchronized
+    fun remove(opId: String) {
+        save(loadAll().filterNot { it.opId == opId })
+    }
+
+    @Synchronized
+    private fun save(records: List<Record>) {
+        val arr = JSONArray()
+        for (r in records) {
+            arr.put(JSONObject().put("op_id", r.opId).put("app_id", r.appId).put("op", r.op)
+                .put("outcome", r.outcome).put("reason", r.reason))
+        }
+        dir.mkdirs()
+        atomicWriteText(file, arr.toString())
+    }
+}

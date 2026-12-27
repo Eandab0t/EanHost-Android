@@ -86,6 +86,18 @@ object Types {
     const val JOB_CANCEL = "job.cancel"
     const val HEARTBEAT_ACK = "heartbeat.ack"
     const val JOB_RESULT_ACK = "job.result.ack"
+
+    // phase2.3 §8.3: application-management protocol — mirrors
+    // internal/protocol/protocol.go's new Type constants exactly.
+    const val RUNTIME_CAPABILITY = "runtime.capability"
+    const val APP_INVENTORY = "app.inventory"
+    const val APP_STATUS_REPORT = "app.status.report"
+    const val APP_OP_REQUEST = "app.op.request"
+    const val APP_OP_RESULT = "app.op.result"
+    const val APP_OP_ACK = "app.op.ack"
+    const val APP_CRASH_EVENT = "app.crash.event"
+    const val APP_LOG_REQUEST = "app.log.request"
+    const val APP_LOG_CHUNK = "app.log.chunk"
 }
 
 /**

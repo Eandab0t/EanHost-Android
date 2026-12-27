@@ -1,6 +1,9 @@
 package com.eandab0t.eanhost.net
 
+import com.eandab0t.eanhost.appmanager.AppManager
+import com.eandab0t.eanhost.appmanager.AppOpPendingStore
 import com.eandab0t.eanhost.identity.AgentIdentity
+import com.eandab0t.eanhost.runtime.provider.AppRuntime
 import com.eandab0t.eanhost.workload.CompletedJobLedger
 import com.eandab0t.eanhost.workload.PendingResultStore
 import com.eandab0t.eanhost.workload.WorkloadSpec
@@ -77,6 +80,13 @@ class EanHubClient(
     private val supervisor: WorkloadSupervisor,
     private val pendingResults: PendingResultStore? = null,
     private val completedJobs: CompletedJobLedger? = null,
+    // phase2.3 §8.3: when given, this client also drives AppManager
+    // over the wire — reports its inventory/runtime capability on
+    // connect, executes incoming app.op.request/app.log.request, and
+    // keeps its own durable app-op-result queue (appOpPending) until
+    // each is actually acked, same discipline as job.result above.
+    private val appManager: AppManager? = null,
+    private val appOpPending: AppOpPendingStore? = null,
     private val telemetry: (() -> HeartbeatTelemetry)? = null,
     private val onStateChange: (ConnState, String?) -> Unit,
 ) {
@@ -228,6 +238,7 @@ class EanHubClient(
         val writeLock = Object() // same single-writer discipline as the Go agent's writeMu
 
         reconcilePendingResults(ssl, writeLock)
+        reportAppManagerStateOnConnect(ssl, writeLock)
 
         val hb = Thread {
             try {
@@ -282,6 +293,12 @@ class EanHubClient(
                     val jobId = env.body.optString("job_id", "")
                     if (jobId.isNotEmpty()) pendingResults?.remove(jobId)
                 }
+                Types.APP_OP_REQUEST -> handleAppOpRequest(ssl, writeLock, env)
+                Types.APP_OP_ACK -> {
+                    val opId = env.body.optString("op_id", "")
+                    if (opId.isNotEmpty()) appOpPending?.remove(opId)
+                }
+                Types.APP_LOG_REQUEST -> handleAppLogRequest(ssl, writeLock, env)
                 else -> { /* unknown/unhandled types are ignored, same forward-compatibility rule as the Go side */ }
             }
         }
@@ -303,6 +320,95 @@ class EanHubClient(
                 .put("output", r.output).put("exit_code", r.exitCode).put("duration_ms", r.durationMs)
             sendSigned(ssl, writeLock, Types.JOB_RESULT, body)
         }
+    }
+
+    /** Sent once per (re)connection: what runtimes are usable right
+     * now, and the full current application inventory — so the
+     * controller's own records self-heal after any disconnect
+     * without a separate reconcile message type (phase2.3 §8.3). Any
+     * app-op results still awaiting their ack are resent here too,
+     * exactly like [reconcilePendingResults] does for jobs. */
+    private fun reportAppManagerStateOnConnect(ssl: SSLSocket, writeLock: Any) {
+        val am = appManager ?: return
+        val runtimesBody = JSONObject().put("runtimes", org.json.JSONArray(am.availableRuntimes().map { it.name.lowercase() }))
+        sendSigned(ssl, writeLock, Types.RUNTIME_CAPABILITY, runtimesBody)
+
+        val apps = org.json.JSONArray()
+        for (status in am.listApps()) {
+            apps.put(appStatusToJson(status))
+        }
+        sendSigned(ssl, writeLock, Types.APP_INVENTORY, JSONObject().put("apps", apps))
+
+        for (r in appOpPending?.loadAll() ?: emptyList()) {
+            val body = JSONObject().put("op_id", r.opId).put("app_id", r.appId).put("op", r.op)
+                .put("outcome", r.outcome).put("reason", r.reason)
+            sendSigned(ssl, writeLock, Types.APP_OP_RESULT, body)
+        }
+    }
+
+    private fun appStatusToJson(status: AppManager.AppStatus): JSONObject {
+        val o = JSONObject()
+        o.put("app_id", status.record.id)
+        o.put("runtime", status.record.runtime.name.lowercase())
+        o.put("version", status.record.version)
+        o.put("desired_running", status.record.desiredRunning)
+        o.put("observed_state", status.observedState.name)
+        status.pid?.let { o.put("pid", it) }
+        status.lastExitCode?.let { o.put("last_exit_code", it) }
+        status.record.pendingOperation?.let { o.put("pending_operation", it) }
+        return o
+    }
+
+    /** Executes a controller-requested start/stop/restart/remove
+     * against the local [AppManager] — never a free-form command, a
+     * closed four-value enum exactly matching protocol.AppOp on the
+     * Go side (phase2.3 §8.3: "never introduce a general unrestricted
+     * remote shell"). The result is recorded durably BEFORE the send
+     * is attempted and only removed once the matching app.op.ack
+     * arrives — the exact same correction #1 pattern job.result uses. */
+    private fun handleAppOpRequest(ssl: SSLSocket, writeLock: Any, env: Envelope) {
+        val am = appManager ?: return
+        val opId = env.body.optString("op_id", "")
+        val appId = env.body.optString("app_id", "")
+        val op = env.body.optString("op", "")
+        val confirmed = env.body.optBoolean("confirmed", false)
+        if (opId.isEmpty() || appId.isEmpty()) return
+
+        val result = when (op) {
+            "start" -> am.start(appId)
+            "stop" -> am.stop(appId)
+            "restart" -> am.restart(appId)
+            "remove" -> am.remove(appId, confirmed)
+            else -> AppManager.Result.Rejected("unknown operation '$op'")
+        }
+        val outcome: String
+        val reason: String
+        when (result) {
+            is AppManager.Result.Ok -> { outcome = "succeeded"; reason = "" }
+            is AppManager.Result.Rejected -> { outcome = "failed"; reason = result.reason }
+        }
+        appOpPending?.add(AppOpPendingStore.Record(opId, appId, op, outcome, reason))
+        val body = JSONObject().put("op_id", opId).put("app_id", appId).put("op", op)
+            .put("outcome", outcome).put("reason", reason)
+        // Not removed from appOpPending here even on a successful
+        // write: only a real app.op.ack does that — see APP_OP_ACK
+        // in [serve].
+        sendSigned(ssl, writeLock, Types.APP_OP_RESULT, body)
+    }
+
+    /** Answers a bounded log request directly from AppManager's own
+     * in-memory, already-bounded log — fire-and-forget, no ack
+     * machinery (phase2.3 §8.3's AppLogChunk is read-only convenience
+     * data, not a durable operation). */
+    private fun handleAppLogRequest(ssl: SSLSocket, writeLock: Any, env: Envelope) {
+        val am = appManager ?: return
+        val appId = env.body.optString("app_id", "")
+        val stream = env.body.optString("stream", "stdout")
+        val maxLines = env.body.optInt("max_lines", 200)
+        if (appId.isEmpty()) return
+        val lines = am.logLines(appId, stream, maxLines)
+        val body = JSONObject().put("app_id", appId).put("stream", stream).put("lines", org.json.JSONArray(lines))
+        sendSigned(ssl, writeLock, Types.APP_LOG_CHUNK, body)
     }
 
     /**

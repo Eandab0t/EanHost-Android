@@ -65,6 +65,14 @@ class AppManager(
 
     private fun provider(runtime: AppRuntime): RuntimeProvider? = providers[runtime]
 
+    /** Runtimes this manager can actually confirm usable right now —
+     * phase2.3 §8.3's RuntimeCapabilityReport source. Never a static
+     * list: each provider's own [RuntimeProvider.discover] is asked
+     * fresh, so a runtime that stops being available (e.g. python3
+     * uninstalled) is honestly reported as gone, not cached as
+     * permanently present. */
+    fun availableRuntimes(): List<AppRuntime> = providers.filter { (_, p) -> p.discover() }.keys.toList()
+
     private fun toManifest(r: AppRecord, workingDir: File): AppManifest = AppManifest(
         id = r.id, runtime = r.runtime, workingDir = workingDir, entryPoint = r.entryPoint,
         args = r.args, env = envStore.load(r.id), dependencyManifest = r.dependencyManifest,
@@ -222,6 +230,19 @@ class AppManager(
     }
 
     fun listApps(): List<AppStatus> = store.loadAll().map { inspect(it.id) ?: statusOf(it) }
+
+    /** The bounded log lines this process has actually observed for
+     * [appId]'s [stream] ("stdout"/"stderr"), truncated to the last
+     * [maxLines] — phase2.3 §8.3's "incremental stdout/stderr
+     * retrieval" with its own explicit bound, on top of BoundedLog's
+     * own size cap. Empty (never a guess) if this process instance
+     * has no live ManagedApp for the id, e.g. right after a restart
+     * before the app has been started or inspected. */
+    fun logLines(appId: String, stream: String, maxLines: Int): List<String> {
+        val app = managed[appId] ?: return emptyList()
+        val log = if (stream == "stderr") app.stderr else app.stdout
+        return log.snapshot().takeLast(maxLines.coerceAtLeast(0))
+    }
 
     /** Called once, at process start, before anything else touches
      * this manager (phase2.3 §8.2: "do not blindly restart uncertain

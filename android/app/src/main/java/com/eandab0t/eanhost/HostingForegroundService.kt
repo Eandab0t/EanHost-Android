@@ -118,7 +118,7 @@ class HostingForegroundService : Service() {
         val pendingResults = PendingResultStore(filesDir)
         val completedJobs = CompletedJobLedger(filesDir)
         activeConfigKey = configKey
-        client = EanHubClient(cfg, identity, supervisor!!, pendingResults, completedJobs, telemetry::toHeartbeat) { state, detail ->
+        client = EanHubClient(cfg, identity, supervisor!!, pendingResults, completedJobs, telemetry = telemetry::toHeartbeat) { state, detail ->
             connState = state
             lastError = detail
             nodeId = identity.nodeId
