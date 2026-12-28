@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # ean — X58 CLI for the EanHost control plane. Direct adb; no queue daemon.
 set -u
-DEV="${EAN_DEV:-d45f315a}"
+DEV="${EAN_DEV:-}"
+if [ -z "$DEV" ]; then
+  echo "Set EAN_DEV to the serial of an authorized Android device." >&2
+  exit 2
+fi
 ROOT=/sdcard/EanHost
 TASKS=$ROOT/tasks
 OUT=$ROOT/results

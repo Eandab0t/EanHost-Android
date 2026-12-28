@@ -8,8 +8,7 @@ import java.util.concurrent.TimeUnit
  * two real-controller tests don't duplicate this logic. */
 object GoProcessHarness {
     fun repoDir(): File? {
-        val repo = System.getenv("EAN_HUB_REPO") ?: "/home/user/ean-hub"
-        val dir = File(repo)
+        val dir = System.getenv("EAN_HUB_REPO")?.takeIf { it.isNotBlank() }?.let(::File) ?: return null
         return if (dir.isDirectory) dir else null
     }
 

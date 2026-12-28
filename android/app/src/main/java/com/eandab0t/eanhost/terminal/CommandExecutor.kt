@@ -15,6 +15,8 @@ import java.util.concurrent.TimeUnit
  * testable in a plain JVM test, unlike the Fragment that uses it.
  */
 object CommandExecutor {
+    private const val MAX_OUTPUT_CHARS = 64 * 1024
+
     /** (label, argv) — argv is exactly what [ProcessBuilder] receives;
      * never a shell string built from operator input. Every command
      * here is read-only: nothing that writes, deletes, or starts a
@@ -36,18 +38,47 @@ object CommandExecutor {
      * error) rather than claiming output it never produced. */
     fun run(index: Int, timeoutSec: Long = 10): Result {
         if (index !in WHITELIST.indices) return Result(-1, "unknown command", false)
-        val (_, argv) = WHITELIST[index]
+        return runArgv(WHITELIST[index].second, timeoutSec)
+    }
+
+    internal fun runArgv(argv: List<String>, timeoutSec: Long): Result {
         val proc = try {
             ProcessBuilder(argv).redirectErrorStream(true).start()
         } catch (e: Exception) {
             return Result(-1, "failed to run ${argv.joinToString(" ")}: ${e.message}", false)
         }
-        val output = proc.inputStream.bufferedReader().use { it.readText() }
+        val output = StringBuilder()
+        var truncated = false
+        val reader = Thread {
+            try {
+                proc.inputStream.bufferedReader().use { input ->
+                    val buffer = CharArray(4096)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        synchronized(output) {
+                            val room = MAX_OUTPUT_CHARS - output.length
+                            if (room > 0) output.append(buffer, 0, minOf(room, count))
+                            if (count > room) truncated = true
+                        }
+                    }
+                }
+            } catch (_: Exception) { /* process was killed or its stream closed on timeout */ }
+        }.apply { isDaemon = true; start() }
         val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
         if (!finished) {
             proc.destroyForcibly()
-            return Result(-1, output, timedOut = true)
+            proc.waitFor(1, TimeUnit.SECONDS)
         }
-        return Result(proc.exitValue(), output, timedOut = false)
+        reader.join(1000)
+        if (reader.isAlive) {
+            proc.inputStream.close()
+            reader.join(1000)
+        }
+        val captured = synchronized(output) {
+            output.toString() + if (truncated) "\n(output truncated at 64 KiB)" else ""
+        }
+        if (!finished) return Result(-1, captured, timedOut = true)
+        return Result(proc.exitValue(), captured, timedOut = false)
     }
 }

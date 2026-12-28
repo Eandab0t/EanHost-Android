@@ -38,7 +38,9 @@ enum class ProcessState { NOT_STARTED, INSTALLING_DEPENDENCIES, STARTING, RUNNIN
  * counts") — a single pathological line with no newline could still
  * grow this without limit, so each line is itself truncated before
  * it is stored. */
-class BoundedLog(private val maxLines: Int = 1000, private val maxLineChars: Int = 4000) {
+internal const val MAX_LOG_LINE_CHARS = 4000
+
+class BoundedLog(private val maxLines: Int = 1000, private val maxLineChars: Int = MAX_LOG_LINE_CHARS) {
     private val lines = ArrayDeque<String>()
     private val lock = Object()
     fun append(line: String) = synchronized(lock) {

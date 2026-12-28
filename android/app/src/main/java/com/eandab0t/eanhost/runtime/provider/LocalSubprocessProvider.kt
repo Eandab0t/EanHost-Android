@@ -1,6 +1,5 @@
 package com.eandab0t.eanhost.runtime.provider
 
-import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
@@ -27,6 +26,7 @@ import java.util.concurrent.TimeUnit
 class LocalSubprocessProvider(
     appRuntime: AppRuntime,
     private val interpreterPath: String,   // e.g. "python3" or "node" — resolved once at construction, not per-launch
+    private val dependencyInstallTimeoutSec: Long = 120,
     private val installerArgv: (workingDir: File) -> List<String>,
 ) : RuntimeProvider {
     override val runtime: AppRuntime = appRuntime
@@ -138,8 +138,12 @@ class LocalSubprocessProvider(
             app.stderr.append("[provider] dependency install error: ${e.message}")
             return false
         }
-        drainInto(proc.inputStream, app.stdout)
-        val finished = proc.waitFor(120, TimeUnit.SECONDS)
+        // Drain concurrently: reading to EOF first would block here
+        // until the installer exits, so the deadline below could never
+        // fire for a hung dependency command.
+        val outputDrainer = Thread({ drainInto(proc.inputStream, app.stdout) }, "install-output-${manifest.id}")
+            .apply { isDaemon = true; start() }
+        val finished = proc.waitFor(dependencyInstallTimeoutSec, TimeUnit.SECONDS)
         if (!finished) {
             // A timed-out install is a DEFINITE failure, not an
             // uncertain one left running (Stage8.1: "dependency
@@ -150,9 +154,12 @@ class LocalSubprocessProvider(
             // attempt is still running in the background.
             proc.destroyForcibly()
             proc.waitFor(5, TimeUnit.SECONDS)
-            app.stderr.append("[provider] dependency install timed out after 120s and was killed")
+            proc.inputStream.close()
+            outputDrainer.join(1000)
+            app.stderr.append("[provider] dependency install timed out after ${dependencyInstallTimeoutSec}s and was killed")
             return false
         }
+        outputDrainer.join(1000)
         val ok = proc.exitValue() == 0
         if (!ok) app.stderr.append("[provider] dependency install failed with exit code ${proc.exitValue()}")
         return ok
@@ -373,12 +380,25 @@ class LocalSubprocessProvider(
 
     private fun drainInto(stream: java.io.InputStream, log: BoundedLog) {
         try {
-            BufferedReader(InputStreamReader(stream)).use { r ->
-                var line: String?
+            InputStreamReader(stream).use { reader ->
+                val buffer = CharArray(4096)
+                val line = StringBuilder()
+                var truncated = false
                 while (true) {
-                    line = r.readLine() ?: break
-                    log.append(line!!)
+                    val count = reader.read(buffer)
+                    if (count < 0) break
+                    for (i in 0 until count) {
+                        val char = buffer[i]
+                        if (char == '\n') {
+                            log.append(line.toString() + if (truncated) "...[truncated]" else "")
+                            line.setLength(0)
+                            truncated = false
+                        } else if (char != '\r') {
+                            if (line.length < MAX_LOG_LINE_CHARS - "...[truncated]".length) line.append(char) else truncated = true
+                        }
+                    }
                 }
+                if (line.isNotEmpty() || truncated) log.append(line.toString() + if (truncated) "...[truncated]" else "")
             }
         } catch (_: Exception) { /* stream closed when the process exits/is destroyed */ }
     }

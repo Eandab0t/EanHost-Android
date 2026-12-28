@@ -71,7 +71,7 @@ what Phase 1.1 already covers.
 ### EanHost-Android (Kotlin)
 
 ```
-$ EAN_HUB_REPO=/home/user/ean-hub ./gradlew testDebugUnitTest -Deanhub.interop.required=true
+$ EAN_HUB_REPO=/path/to/ean-hub ./gradlew testDebugUnitTest -Deanhub.interop.required=true
 com.eandab0t.eanhost.net.InteropTest            tests=1 skipped=0 failures=0 errors=0
 com.eandab0t.eanhost.net.ProtocolTest           tests=6 skipped=0 failures=0 errors=0
 com.eandab0t.eanhost.net.SixNodeSimTest         tests=1 skipped=0 failures=0 errors=0

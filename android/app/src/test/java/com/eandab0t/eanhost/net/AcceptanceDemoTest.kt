@@ -56,8 +56,7 @@ import java.util.zip.ZipOutputStream
  */
 class AcceptanceDemoTest {
     private fun findOrBuildController(): File? {
-        val repo = System.getenv("EAN_HUB_REPO") ?: "/home/user/ean-hub"
-        val repoDir = File(repo)
+        val repoDir = System.getenv("EAN_HUB_REPO")?.takeIf { it.isNotBlank() }?.let(::File) ?: return null
         if (!repoDir.isDirectory) return null
         val bin = File.createTempFile("endehubd", "")
         bin.delete()

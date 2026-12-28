@@ -139,7 +139,7 @@ the previous version's real code.
 
 ## Stage 6 — EanXP compatibility target (EanHost-Android, read-only audit of EanXP)
 
-Audited `/home/user/eanxp`'s real `requirements.txt` and `main.py`:
+Audited a local EanXP checkout's real `requirements.txt` and `main.py`:
 Python 3.10+ (uses `X | None` union syntax), dependencies
 `discord.py`/`aiosqlite`/`python-dotenv`/`flask`/`aiohttp`, entry
 point `main.py`, no external database server (a single sqlite file
@@ -197,7 +197,7 @@ ok  github.com/Eandab0t/EAN-Hub/internal/identity
 ok  github.com/Eandab0t/EAN-Hub/internal/protocol
 ok  github.com/Eandab0t/EAN-Hub/internal/store
 
-$ EAN_HUB_REPO=/home/user/ean-hub ./gradlew testDebugUnitTest -Deanhub.interop.required=true
+$ EAN_HUB_REPO=/path/to/ean-hub ./gradlew testDebugUnitTest -Deanhub.interop.required=true
 com.eandab0t.eanhost.deploy.AppDeployerTest                          tests=6
 com.eandab0t.eanhost.net.InteropTest                                 tests=1
 com.eandab0t.eanhost.net.ProtocolTest                                tests=6

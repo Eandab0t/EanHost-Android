@@ -11,7 +11,7 @@
 
 Shared root on the device: `/sdcard/EanHost` (single sdcardfs tree, same view for
 `adb shell`, Termux apps, and the X58 over adb). Everything below is tested and
-holds for BOTH tablets (T337T `d45f315a` and A10e `RF8MB2B74QR`) -- the layout
+holds for both previously tested tablets -- the layout
 below is per-device (each tablet's `/sdcard` is its own storage).
 
 ## Layout (device)
@@ -41,11 +41,11 @@ the job file. Directives:
 Result: `<job>.out` = output, `<job>.exit` = exit status, both in `results/`.
 
 ## Primitive commands (X58 CLI)
-`~/t337t/eanhost/ean` (add to PATH if desired). For send/fetch/cmd/run, watch.sh
+`./ean` (add to PATH if desired). For send/fetch/cmd/run, watch.sh
 must be running on the X58 as user `ean`:
 
 ```bash
-nohup bash ~/t337t/eanhost/watch.sh >/tmp/eanhost-daemon.log 2>&1 &
+nohup bash ./watch.sh >/tmp/eanhost-daemon.log 2>&1 &
 
 ean send  /tmp/payload.bin /sdcard/EanHost/files/payload.bin
 ean fetch /sdcard/EanHost/files/payload.bin /tmp/back.bin
@@ -54,14 +54,14 @@ ean cmd   "ls -l /sdcard/EanHost/files"
 ```
 
 `ean` pushes a job file into the queue, then polls `results/` up to EAN_TIMEOUT.
-Other serials (e.g. the A10e, RF8MB2B74QR): `EAN_DEV=RF8MB2B74QR ean cmd "id"`
+To select a different device: `EAN_DEV=<device-serial> ean cmd "id"`.
 (NULL/`@adb` carries the serial, so a single watcher serves every device).
 
 **Run exactly ONE watch.sh** (default serial). The queue dir is the SAME storage
 as seen from every device, so a second watcher just races the same files.
 Start it after the X58 boots:
 ```bash
-nohup bash ~/t337t/eanhost/watch.sh >/tmp/eanhost-daemon.log 2>&1 &
+nohup bash ./watch.sh >/tmp/eanhost-daemon.log 2>&1 &
 ```
 
 ## Runbook (X58-side control plane)
@@ -69,7 +69,7 @@ Everything on the X58 side is conventional bash daemons; bring them all back
 after an X58 reboot with one idempotent command:
 
 ```bash
-bash ~/t337t/eanhost/eanhost-up.sh
+bash ./eanhost-up.sh
 ```
 
 It ensures one instance each of: `watch.sh` (queue), and per device
@@ -87,8 +87,7 @@ immediately instead of running concurrently. Logs: `/tmp/eanhost-daemon.log`,
 `-twatch.log`, `-swatch.log`, `-twatch-a10e.log`, `-swatch-a10e.log`.
 
 ## Reboot self-heal (VERIFIED, no human on the tablet)
-- ADB authorization persists across reboot (keys at `/home/ean/.android`, backup
-  `/home/ean/.android-backup/`).
+- ADB authorization persists across reboot (keys under `~/.android`).
 - Supervisor: `swatch` sees the stale `sup.pid` and calls `sstart`; the guarded
   `sstart.sh` checks `kill -0` first, so duplicate/racing starts can't stack
   supervisors.
@@ -165,7 +164,7 @@ ean tstart                  # idempotent launch (wake, focus, inject, wait 15s)
 ean tbot task.sh [name]     # queue a task for the agent (inbox/)
 ean twait taskname          # poll termux/outbox/<task>.out + .exit
 ean twatch                  # watchdog loop: every 30s, tstart if stale. Run THIS on the X58:
-  #   nohup bash -c "exec ~/t337t/eanhost/ean twatch >> /tmp/eanhost-twatch.log 2>&1" &
+  #   nohup bash -c "exec ./ean twatch >> /tmp/eanhost-twatch.log 2>&1" &
 ```
 
 Things that are VERIFIED:
@@ -192,23 +191,23 @@ Things that are VERIFIED:
   (`kill -0` on `sup.pid` before spawning), so `ean psup start` / `swatch`
   cannot stack supervisors anymore. Same discipline via pidfiles:
   one `watch.sh`, one `twatch`+`swatch` per device.
-- **Never `adb kill-server` on the X58.** It regenerates the keypair and both
-  devices drop to `unauthorized` (recovery = tap "Allow USB debugging" again on
-  each tablet). Keys now live at `/home/ean/.android/` and are backed up to
-  `/home/ean/.android-backup/`; a restart reuses them (verified: survived
-  kill-server AND reboot). If keys are ever lost, restore from the backup.
+- **Never `adb kill-server` on the host.** It may invalidate authorization and
+  devices can drop to `unauthorized` (recovery = tap "Allow USB debugging" on
+  each tablet). Back up the host user's `~/.android/` keys before changing ADB;
+  a restart should reuse them (verified: survived kill-server AND reboot). If keys
+  are ever lost, restore from a backup.
 - Security: the watcher executes queue files as user `ean` on the X58, and the
   supervisor executes task files as shell uid on the device. Anything that can
   write to `queue/` or `tasks/` on the LAN device is remote-code. Intended, but
   only trust the LAN.
 ## Web panel (EanHost Control)
-- URL: `http://<x58-lan-ip>:8443` (typical http://192.168.1.150:8443), HTTP from LAN.
+- URL: `http://<x58-lan-ip>:8443`, HTTP from LAN.
 - Single admin password: sha256 in `panel/config.json`. Change it:
-  `python3 /home/ean/t337t/eanhost/panel/panel.py --set-pass '<new>'`
+  `python3 <clone-path>/panel/panel.py --set-pass '<new>'`
   (writes config.json atomically; no restart needed - read per request).
 - Start/stop (also wired into `eanhost-up.sh` at the end, so it comes back on
   X58 reboot via the existing cron @reboot line):
-  `bash /home/ean/t337t/eanhost/panel/start.sh`  (idempotent, single instance)
+  `bash <clone-path>/panel/start.sh`  (idempotent, single instance)
   `pkill -f 'panel.py --port 8443'`
 - Runs as user `ean`, stdlib only (http.server + adb), binds 0.0.0.0:8443.
   Adb server must be running for the panel (it shells out `adb -s <serial>`).
@@ -225,5 +224,5 @@ Things that are VERIFIED:
   via: `nft insert rule inet host_filter input ip saddr 192.168.1.0/24 tcp dport 8443 accept`
   and persisted in `/etc/nftables.conf` (root). If it gets dropped again, re-add.
 - A10e queue note: the shared `watch.sh` only polls the T337T queue. A10e
-  cmd/send/fetch need `EAN_DEV=RF8MB2B74QR` (bot/tbot) or a second watch.sh.
+  cmd/send/fetch need `EAN_DEV=<device-serial>` (bot/tbot) or a second watch.sh.
   The panel talks to either device directly over adb, so no such limitation.

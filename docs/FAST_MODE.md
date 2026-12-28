@@ -77,15 +77,15 @@ and `tcp_port` on the device explicitly if you prefer fixed numbers.
 
 1. **Host panel + runner (done):**
    ```
-   scp panel/panel.py   ean@host:/home/ean/t337t/eanhost/panel/panel.py
-   scp termux-bots/runner.py ean@host:/home/ean/t337t/eanhost/termux-bots/runner.py
-   scp panel/static/index.html ean@host:/home/ean/t337t/eanhost/panel/static/index.html
+   scp panel/panel.py <host-user>@<host>:<clone-path>/panel/panel.py
+   scp termux-bots/runner.py <host-user>@<host>:<clone-path>/termux-bots/runner.py
+   scp panel/static/index.html <host-user>@<host>:<clone-path>/panel/static/index.html
    python3 -m py_compile panel/panel.py termux-bots/runner.py   # sanity
    ```
    The panel is supervised by `panel/start.sh` (called by `eanhost-up.sh`, which
    cron runs every minute via `host-watchdog.sh`). Restart it with:
    ```
-   bash /home/ean/t337t/eanhost/panel/start.sh
+   bash <clone-path>/panel/start.sh
    ```
    (If it says "already running", `pkill -f 'panel.py --port 8443'` first, or
    just let the next cron tick pick it up.)
@@ -106,16 +106,16 @@ the existing forwards, which stop at 18999.
 
 | index | node | serial | fast | tcp_port |
 | --- | --- | --- | --- | --- |
-| 0 | A10e | `RF8MB2B74QR` | **yes** | 19000 |
-| 1 | T337T | `d45f315a` | no | 19001 |
-| 2 | T380 | `b336faa7e413ae41` | **yes** | 19002 |
-| 3 | T380-2 | `755b468fb9ea1b30` | no | 19003 |
+| 0 | A10e | configured node | **yes** | 19000 |
+| 1 | T337T | configured node | no | 19001 |
+| 2 | T380 | configured node | **yes** | 19002 |
+| 3 | T380-2 | configured node | no | 19003 |
 
 - **Stage 0:** new code deployed, `fast_mode:false`, no `runner.json`. Zero
   behaviour change.
 - **Stage 1 — DONE:** A10e. Device `runner.json`
   `{"fast": true, "tcp_bind": "127.0.0.1", "tcp_port": 19000, "inotify": true}`.
-  Host `"fast_mode": true, "fast_nodes": ["RF8MB2B74QR"]`. Verified: latency
+  Host `"fast_mode": true, "fast_nodes": ["<configured-serial>"]`. Verified: latency
   `adb → tcp` (~7 ms), fallback proven (remove forward → silently adb, restore
   → tcp).
 - **Stage 2 — DONE:** T380 (`tcp_port` 19002, live `verify` bot adopted by the
@@ -234,10 +234,10 @@ All four nodes now run Fast Mode over persistent TCP
 
 | Node | Serial | Port | runner pid | agent pid | bots |
 |------|--------|------|-----------|-----------|------|
-| A10e | RF8MB2B74QR | 19000 | 7541 | 24498 | (empty) |
-| T337T | d45f315a | 19001 | 10687 | 10659 | (empty) |
-| T380 | b336faa7e413ae41 | 19002 | 18673 | 18536 | verify |
-| T380-2 | 755b468fb9ea1b30 | 19003 | 21544 | 31349 | e_xp (22999) |
+| A10e | configured node | 19000 | — | — | (empty) |
+| T337T | configured node | 19001 | — | — | (empty) |
+| T380 | configured node | 19002 | — | — | verify |
+| T380-2 | configured node | 19003 | — | — | e_xp |
 
 host `panel/config.json`: `fast_mode:true`, `fast_nodes:[all four]`.
 `/api/status` -> `latency_via:"tcp"` for all four (6-29ms).

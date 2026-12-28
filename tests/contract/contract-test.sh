@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # contract-test.sh — EanHost Durable Queue Contract v1 conformance harness.
 # Host: X58 bash. Drives live tablets over adb and asserts every contract clause.
-# Usage: bash contract-test.sh            # both review-known devices
-#        bash contract-test.sh d45f315a   # one device only
+# Usage: bash contract-test.sh <device-serial> [<device-serial> ...]
 # Reference: QUEUE-CONTRACT.md (../..) §Verification.
 # Device-toolbox-safe: only sh + ls/cat/grep -c/date/dd/cp/mv/rm/sleep on-device.
 set -u
@@ -11,7 +10,10 @@ LD=/tmp/eanhost-contract
 TAG="ct$(date +%s)"
 mkdir -p "$LD"
 PASS=0; FAIL=0; SKIP=0
-DEVICES="${1:-d45f315a RF8MB2B74QR}"
+if [ "$#" -eq 0 ]; then
+  echo "Usage: bash contract-test.sh <device-serial> [<device-serial> ...]" >&2
+  exit 2
+fi
 
 report()  { printf '%-14s %-24s %-5s %s\n' "$1" "$2" "$3" "${4:-}"; }
 done_sum() { PASS=$((PASS+1)); report "$1" "$2" PASS "$3"; }
@@ -50,13 +52,13 @@ push_job() { # serial, tag, name, local-file
 }
 
 echo "== EanHost Durable Queue Contract v1 conformance =="
-echo "tag=$TAG  devices=$DEVICES"
+echo "tag=$TAG  devices=$*"
 
 if ! adb devices 2>/dev/null | grep -q "device$"; then
   echo "ABORT: no adb devices in 'device' state (check USB / auth)"; exit 2
 fi
 
-for serial in $DEVICES; do
+for serial in "$@"; do
   echo "--- device $serial"
   s="$serial"
 

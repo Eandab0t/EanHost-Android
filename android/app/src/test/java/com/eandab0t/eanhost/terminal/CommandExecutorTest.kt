@@ -1,8 +1,10 @@
 package com.eandab0t.eanhost.terminal
 
+import com.eandab0t.eanhost.runtime.provider.LocalSubprocessProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class CommandExecutorTest {
@@ -28,5 +30,16 @@ class CommandExecutorTest {
         val result = CommandExecutor.run(999)
         assertEquals(-1, result.exitCode)
         assertFalse(result.timedOut)
+    }
+
+    @Test
+    fun timeoutStopsACommandThatHasAlreadyWrittenOutput() {
+        val python = LocalSubprocessProvider.locate("python3")
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val result = CommandExecutor.runArgv(
+            listOf(python!!, "-c", "import time; print('started', flush=True); time.sleep(60)"), 1,
+        )
+        assertTrue(result.timedOut)
+        assertTrue(result.output.contains("started"))
     }
 }
