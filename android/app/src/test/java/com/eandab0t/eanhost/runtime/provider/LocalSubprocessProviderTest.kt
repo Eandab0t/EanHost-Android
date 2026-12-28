@@ -98,9 +98,9 @@ class LocalSubprocessProviderTest {
         val dir = File.createTempFile("py-install-timeout", "").also { it.delete(); it.mkdirs() }
         try {
             writeFile(dir, "requirements.txt", "")
-            val provider = LocalSubprocessProvider(AppRuntime.PYTHON, pythonPath, { _ ->
+            val provider = LocalSubprocessProvider(AppRuntime.PYTHON, pythonPath, dependencyInstallTimeoutSec = 1) { _ ->
                 listOf(pythonPath, "-c", "import time; print('installer started', flush=True); time.sleep(60)")
-            }, dependencyInstallTimeoutSec = 1)
+            }
             val manifest = AppManifest(
                 id = "py-install-timeout", runtime = AppRuntime.PYTHON,
                 workingDir = dir, entryPoint = "main.py", dependencyManifest = "requirements.txt",

@@ -26,8 +26,8 @@ import java.util.concurrent.TimeUnit
 class LocalSubprocessProvider(
     appRuntime: AppRuntime,
     private val interpreterPath: String,   // e.g. "python3" or "node" — resolved once at construction, not per-launch
-    private val installerArgv: (workingDir: File) -> List<String>,
     private val dependencyInstallTimeoutSec: Long = 120,
+    private val installerArgv: (workingDir: File) -> List<String>,
 ) : RuntimeProvider {
     override val runtime: AppRuntime = appRuntime
 
