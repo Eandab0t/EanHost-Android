@@ -52,6 +52,26 @@ class LocalSubprocessProviderTest {
     }
 
     @Test
+    fun outputWithoutNewlinesIsTruncatedWhileItIsRead() {
+        val python = LocalSubprocessProvider.python()
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val dir = File.createTempFile("py-long-line", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "main.py", "print('x' * 1000000, end='')\n")
+            val app = ManagedApp(AppManifest("py-long-line", AppRuntime.PYTHON, dir, "main.py"))
+            python!!.start(app)
+            val deadline = System.currentTimeMillis() + 5000
+            while (app.state != ProcessState.STOPPED && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            assertEquals(ProcessState.STOPPED, app.state)
+            val line = app.stdout.snapshot().single()
+            assertTrue(line.length <= 4000)
+            assertTrue(line.endsWith("...[truncated]"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun realNodeAppRunsAndProducesRealStdout() {
         val node = LocalSubprocessProvider.node()
         assumeTrue("node not on PATH in this environment; skipping", node != null)
@@ -65,6 +85,32 @@ class LocalSubprocessProviderTest {
             while (app.state != ProcessState.STOPPED && System.currentTimeMillis() < deadline) Thread.sleep(50)
             assertEquals(ProcessState.STOPPED, app.state)
             assertTrue(app.stdout.snapshot().any { it.contains("hello from a real node subprocess") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun dependencyInstallDeadlineKillsAProcessThatKeepsRunningAfterWritingOutput() {
+        val python = LocalSubprocessProvider.locate("python3")
+        assumeTrue("python3 not on PATH in this environment; skipping", python != null)
+        val pythonPath = python!!
+        val dir = File.createTempFile("py-install-timeout", "").also { it.delete(); it.mkdirs() }
+        try {
+            writeFile(dir, "requirements.txt", "")
+            val provider = LocalSubprocessProvider(AppRuntime.PYTHON, pythonPath, { _ ->
+                listOf(pythonPath, "-c", "import time; print('installer started', flush=True); time.sleep(60)")
+            }, dependencyInstallTimeoutSec = 1)
+            val manifest = AppManifest(
+                id = "py-install-timeout", runtime = AppRuntime.PYTHON,
+                workingDir = dir, entryPoint = "main.py", dependencyManifest = "requirements.txt",
+            )
+            val app = ManagedApp(manifest)
+            val startedAt = System.nanoTime()
+            assertFalse(provider.installDependencies(manifest, app))
+            assertTrue("the configured deadline must stop the installer promptly", System.nanoTime() - startedAt < TimeUnit.SECONDS.toNanos(5))
+            assertTrue(app.stdout.snapshot().any { it.contains("installer started") })
+            assertTrue(app.stderr.snapshot().any { it.contains("timed out after 1s") })
         } finally {
             dir.deleteRecursively()
         }

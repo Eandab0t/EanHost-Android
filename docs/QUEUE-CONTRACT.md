@@ -144,35 +144,35 @@ the LAN. Intended; LAN-only. (Existing hardening, restated for the contract.)
 Harness: `server/tests/contract/contract-test.sh` (runs on X58, drives both
 tablets over adb, unique per-run tag, self-cleaning).
 
-Run #1 — `d45f315a` (T337T): 10 PASS / 0 FAIL / 1 SKIP (termux lane skipped on
+Run #1 — Device A: 10 PASS / 0 FAIL / 1 SKIP (termux lane skipped on
 a harness parse bug; agent was actually alive).
 
-Run #2 — `d45f315a` + `RF8MB2B74QR` after fix: **21 PASS / 0 FAIL / 1 SKIP.**
+Run #2 — Devices A and B after fix: **21 PASS / 0 FAIL / 1 SKIP.**
 
 | device | lane | check group | result |
 |--------|------|-------------|--------|
-| d45f315a | — | device-lane worker alive + `sup.lock` consistent (sup 2180) | PASS |
-| d45f315a | device | burst of 4 jobs: completion `.exit` ×4 appear | PASS |
-| d45f315a | device | exit codes preserved (ok=0 err=7 wait=0 fm=0) | PASS |
-| d45f315a | device | stdout captured (hello / slow-done) | PASS |
-| d45f315a | device | progress signal: `.out` exists while `.exit` absent | PASS |
-| d45f315a | device | archive: inputs out of `tasks/`, 4/4 in `done/` | PASS |
-| d45f315a | device | exactly-once: `run b=[name]` ×1 per job in `svc.log` | PASS |
-| d45f315a | device | file round-trip through queue: md5 identical | PASS |
-| d45f315a | device | job-internal `cp`+`mv` on tablet storage | PASS |
-| d45f315a | termux | inbox→outbox `.out`/`.exit`→`termux/done/`, exit 0 | PASS |
-| d45f315a | x58 | `@adb` directive via `watch.sh` → `results/`, input consumed | PASS * |
-| RF8MB2B74QR | — | device-lane worker alive + `sup.lock` consistent (sup 13968) | PASS |
-| RF8MB2B74QR | device | burst of 4 jobs: completion `.exit` ×4 appear | PASS |
-| RF8MB2B74QR | device | exit codes preserved (0/7/0/0) | PASS |
-| RF8MB2B74QR | device | stdout captured | PASS |
-| RF8MB2B74QR | device | progress signal: `.out` before `.exit` | PASS |
-| RF8MB2B74QR | device | archive: `tasks/`→`done/` 4/4 | PASS |
-| RF8MB2B74QR | device | exactly-once `run b=` markers ×1 | PASS |
-| RF8MB2B74QR | device | file round-trip md5 identical | PASS |
-| RF8MB2B74QR | device | job-internal `cp`+`mv` | PASS |
-| RF8MB2B74QR | termux | inbox→outbox→`termux/done/`, exit 0 | PASS |
-| RF8MB2B74QR | x58 | SKIP by design (only `d45f315a` had a `watch.sh`) | SKIP * |
+| Device A | — | device-lane worker alive + `sup.lock` consistent | PASS |
+| Device A | device | burst of 4 jobs: completion `.exit` ×4 appear | PASS |
+| Device A | device | exit codes preserved (ok=0 err=7 wait=0 fm=0) | PASS |
+| Device A | device | stdout captured (hello / slow-done) | PASS |
+| Device A | device | progress signal: `.out` exists while `.exit` absent | PASS |
+| Device A | device | archive: inputs out of `tasks/`, 4/4 in `done/` | PASS |
+| Device A | device | exactly-once: `run b=[name]` ×1 per job in `svc.log` | PASS |
+| Device A | device | file round-trip through queue: md5 identical | PASS |
+| Device A | device | job-internal `cp`+`mv` on tablet storage | PASS |
+| Device A | termux | inbox→outbox `.out`/`.exit`→`termux/done/`, exit 0 | PASS |
+| Device A | x58 | `@adb` directive via `watch.sh` → `results/`, input consumed | PASS * |
+| Device B | — | device-lane worker alive + `sup.lock` consistent | PASS |
+| Device B | device | burst of 4 jobs: completion `.exit` ×4 appear | PASS |
+| Device B | device | exit codes preserved (0/7/0/0) | PASS |
+| Device B | device | stdout captured | PASS |
+| Device B | device | progress signal: `.out` before `.exit` | PASS |
+| Device B | device | archive: `tasks/`→`done/` 4/4 | PASS |
+| Device B | device | exactly-once `run b=` markers ×1 | PASS |
+| Device B | device | file round-trip md5 identical | PASS |
+| Device B | device | job-internal `cp`+`mv` | PASS |
+| Device B | termux | inbox→outbox→`termux/done/`, exit 0 | PASS |
+| Device B | x58 | SKIP by design (only Device A had a `watch.sh`) | SKIP * |
 
 \* The `x58` rows predate the optimization pass; the lane no longer exists.
 See the banner at the top of this file.

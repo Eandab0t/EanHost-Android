@@ -14,7 +14,7 @@ The v2 history records these milestones:
 - **2.4 — Termux control channel:** native Termux hosting/control protocol. Actual device-side Termux behavior still needs hardware validation.
 - **2.5 — Functional UI:** Terminal, Files, and Applications screens replaced placeholders. The latest commit reports 63 JVM tests passing and a rebuilt debug APK. These results are commit-reported, not rerun in this workspace.
 
-The current workspace did not contain a repository checkout. GitHub reports no status checks for the Phase 2.5 commit. No Android device or emulator run is evidenced by the latest commit. The v2 README and release badge still describe the older web-panel setup.
+GitHub reports no status checks for the Phase 2.5 commit. No Android device or emulator run is evidenced by the latest commit. The v2 README and release badge still describe the older web-panel setup.
 
 ## Remaining milestones
 

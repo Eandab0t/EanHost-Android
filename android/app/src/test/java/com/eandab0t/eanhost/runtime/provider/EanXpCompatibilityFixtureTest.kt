@@ -12,7 +12,7 @@ import java.net.URL
 /**
  * Phase2.2 Stage6: a sanitized compatibility fixture modeled on the
  * ACTUAL EanXP repository's real structure (audited directly from
- * /home/user/eanxp's requirements.txt and main.py, not guessed):
+ * the local EanXP checkout's requirements.txt and main.py, not guessed):
  *
  *   - Python 3.10+ (main.py uses `X | None` union syntax).
  *   - Dependencies: discord.py, aiosqlite, python-dotenv, flask,
