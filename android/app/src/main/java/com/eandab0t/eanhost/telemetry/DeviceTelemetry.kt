@@ -87,10 +87,14 @@ class DeviceTelemetry(private val ctx: Context) {
      * targets, including the 600MB-RAM low-end tablet. */
     fun cpuPct(): Double? = null
 
-    fun toHeartbeat(): HeartbeatTelemetry = HeartbeatTelemetry(
-        cpuPct = cpuPct(),
-        memUsedMb = memUsedMb(),
-        memTotalMb = memTotalMb(),
-        diskFreeMb = storageFreeMb(),
-    )
+    fun toHeartbeat(): HeartbeatTelemetry {
+        val activityManager = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memory = ActivityManager.MemoryInfo().also(activityManager::getMemoryInfo)
+        return HeartbeatTelemetry(
+            cpuPct = cpuPct(),
+            memUsedMb = (memory.totalMem - memory.availMem) / (1024 * 1024),
+            memTotalMb = memory.totalMem / (1024 * 1024),
+            diskFreeMb = storageFreeMb(),
+        )
+    }
 }
