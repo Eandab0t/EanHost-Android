@@ -36,6 +36,7 @@ class ServersFragment : Fragment() {
     private lateinit var listContainer: LinearLayout
     private lateinit var appListContainer: LinearLayout
     private val handler = Handler(Looper.getMainLooper())
+    private val refreshCallback = Runnable { refresh() }
     private var expandedLogId: String? = null
     private var expandedAppLogId: String? = null
     private var pendingImportAppId: String? = null
@@ -164,11 +165,12 @@ class ServersFragment : Fragment() {
 
     override fun onPause() {
         super.onPause()
-        handler.removeCallbacksAndMessages(null)
+        handler.removeCallbacks(refreshCallback)
     }
 
     private fun refresh() {
-        if (!isAdded) return
+        handler.removeCallbacks(refreshCallback)
+        if (!isResumed || view == null) return
         val ctx = requireContext()
         listContainer.removeAllViews()
         val workloads = HostingForegroundService.supervisor?.list() ?: emptyList()
@@ -194,7 +196,7 @@ class ServersFragment : Fragment() {
             appListContainer.addView(buildAppRow(ctx, a))
         }
 
-        handler.postDelayed({ refresh() }, 2000)
+        handler.postDelayed(refreshCallback, 2000)
     }
 
     private fun appStateColor(ctx: android.content.Context, state: ProcessState): Int = when (state) {
