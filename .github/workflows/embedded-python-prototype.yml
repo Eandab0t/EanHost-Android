@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     branches: [chatgpt/embedded-python-prototype]
+  pull_request:
+    branches: [chatgpt/embedded-python-prototype]
 permissions:
   contents: read
 jobs:
