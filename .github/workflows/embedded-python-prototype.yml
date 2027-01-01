@@ -67,6 +67,11 @@ jobs:
         run: |
           test -e /dev/kvm || { echo "No hardware virtualization on runner"; exit 1; }
           sudo chmod a+rw /dev/kvm
+          adb="$ANDROID_HOME/platform-tools/adb"
+          mkdir -p "$HOME/.android"
+          "$adb" keygen "$RUNNER_TEMP/ean-adbkey"
+          echo "ADB_VENDOR_KEYS=$RUNNER_TEMP/ean-adbkey" >> "$GITHUB_ENV"
+          ADB_VENDOR_KEYS="$RUNNER_TEMP/ean-adbkey" "$adb" start-server
           android --no-metrics --sdk="$ANDROID_HOME" sdk install emulator
           android --no-metrics --sdk="$ANDROID_HOME" emulator create medium_phone
           android --no-metrics --sdk="$ANDROID_HOME" emulator list
